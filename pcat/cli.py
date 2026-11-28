@@ -1,9 +1,13 @@
 # pcat/cli.py
 from __future__ import annotations
+
 import argparse
+import json
 import sys
+from pathlib import Path
+
 from pcat import __app_name__ as app_name, __version__ as version
-from pcat.box import box_logs, box_ps, box_rm, box_run_foreground, box_stop, box_up, box_attach
+from pcat.box import box_attach, box_logs, box_ps, box_rm, box_run_foreground, box_stop, box_up
 from pcat.config import (
     DEFAULT_CONFIG_PATH,
     add_custom_template,
@@ -12,7 +16,15 @@ from pcat.config import (
     reset_config,
     set_config_value,
 )
+from pcat.modules import (
+    get_build_profiles,
+    inspect_archive,
+    merge_archives,
+    pack_with_profile,
+    split_archive,
+)
 from pcat.packer import pack_project, read_manifest, run_project, unpack_project
+from pcat.plugins import DEFAULT_PLUGINS_DIR, create_plugin_template, get_plugin_manager
 from pcat.templates import create_many_from_template, list_templates
 from pcat.terminal import run_project_cat_terminal
 
@@ -29,8 +41,18 @@ Usage:
   pcat new <template> <name1> [name2 ...] [-o dir] [--force]
                                             Same with space-separated template name
   pcat new --list                           List built-in and custom templates
-  pcat pack <path> [-o out] [--key k] [--chunk-kb 64] [--entry file.py] [--data-only]
+  pcat pack <path> [-o out] [--key k] [--chunk-kb 64] [--entry file.py] [--data-only] [--profile name]
                                             Pack project into .pcat modules (0 or -1 = 1 single file)
+  pcat pack --list-profiles                 List available build profiles and descriptions
+  pcat profiles                             List available build profiles and descriptions
+  pcat inspect <file.pcat> [--key k] [--json]
+                                            Inspect metadata, chunk sizes, and SHA-256 integrity
+  pcat merge <out.pcat> <part1.pcat> <part2.pcat> ... [--key k] [--chunk-kb n] [--on-conflict mode]
+                                            Merge multiple .pcat archives into one module bundle
+  pcat split <file.pcat> [-o dir] [--key k] [--per-file | --parts n]
+                                            Split a .pcat archive into smaller .pcat modules
+  pcat plugins                              List loaded plugins and custom commands
+  pcat plugin init <name> [-o dir]          Generate a starter plugin template
   pcat run <file.pcat> [--key k] [--entry file.py] [-- args...]
                                             Run executable .pcat project directly from terminal
   pcat unpack <file.pcat> [-o dir] [--key k]
@@ -42,6 +64,7 @@ Usage:
                                             Run project inside isolated box in foreground
   pcat box ps                               List boxes and status
   pcat box logs <id_or_name> [--tail 50]   Show stdout/stderr logs of a box
+  pcat box attach <id_or_name>              Attach interactive console to a running box
   pcat box stop <id_or_name>                Stop a running box
   pcat box rm <id_or_name> [--force]        Remove a box and its workspace
   pcat config show                          Show saved config
@@ -69,6 +92,22 @@ Editor (edit <file> / vim <file>):
   Editor CMD mode:  s (save), sq (save & quit), q (quit without saving),
                     py / python / runbypython / rbp (run with Python, live output + input)
 """
+
+BUILTIN_COMMANDS = (
+    "pack",
+    "profiles",
+    "inspect",
+    "merge",
+    "split",
+    "plugins",
+    "plugin",
+    "run",
+    "unpack",
+    "info",
+    "box",
+    "config",
+)
+
 
 def _parse_new_invocation(raw_args: list[str]) -> tuple[str | None, list[str], str | None, bool, bool]:
     first_tok = raw_args[0]
@@ -117,11 +156,42 @@ def _parse_new_invocation(raw_args: list[str]) -> tuple[str | None, list[str], s
         return names[0].lower(), names[1:], output_dir, force, False
     return None, names, output_dir, force, False
 
+
+def _print_profiles() -> int:
+    profiles = get_build_profiles()
+    for p_name in sorted(profiles.keys()):
+        spec = profiles[p_name]
+        desc = str(spec.get("description") or "No description provided.")
+        chunk_kb = spec.get("chunk_kb", "cfg")
+        exec_flag = spec.get("executable", True)
+        print(f"  {p_name:<12} [chunk_kb={chunk_kb}, executable={exec_flag}] - {desc}")
+    return 0
+
+
+def _print_plugins() -> int:
+    mgr = get_plugin_manager()
+    print(f"Plugins dir : {DEFAULT_PLUGINS_DIR}")
+    if not mgr.plugins:
+        print("No plugins loaded.")
+        return 0
+    for pl in mgr.plugins:
+        if pl.error:
+            status = f"ERROR: {pl.error}"
+        elif not pl.enabled:
+            status = "DISABLED"
+        else:
+            cmds = ", ".join(pl.commands) if pl.commands else "-"
+            status = f"OK (commands: {cmds})"
+        print(f"  {pl.name:<16} v{pl.version:<8} [{status}] - {pl.description}")
+    return 0
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="pcat", add_help=False)
     sub = parser.add_subparsers(dest="command")
+
     p_pack = sub.add_parser("pack")
-    p_pack.add_argument("source", help="Project directory or file to pack")
+    p_pack.add_argument("source", nargs="?", default=None, help="Project directory or file to pack")
     p_pack.add_argument("-o", "--output", default=None, help="Output folder or base .pcat path")
     p_pack.add_argument("--key", default=None, help="Obfuscation key (defaults to config)")
     p_pack.add_argument(
@@ -136,30 +206,72 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Mark archive as data-only (cannot be launched via 'pcat run')",
     )
+    p_pack.add_argument("--profile", default=None, help="Named build profile (dev, release, data, or custom)")
+    p_pack.add_argument("--list-profiles", action="store_true", help="List build profiles with descriptions")
+
+    sub.add_parser("profiles")
+
+    p_inspect = sub.add_parser("inspect")
+    p_inspect.add_argument("archive", help="Path to index .pcat file")
+    p_inspect.add_argument("--key", default=None, help="Obfuscation key (defaults to config)")
+    p_inspect.add_argument("--json", action="store_true", help="Output inspection report as JSON")
+
+    p_merge = sub.add_parser("merge")
+    p_merge.add_argument("output", help="Merged output .pcat path or directory")
+    p_merge.add_argument("archives", nargs="+", help="Source .pcat index files to merge")
+    p_merge.add_argument("--key", default=None, help="Obfuscation key (defaults to config)")
+    p_merge.add_argument("--chunk-kb", type=int, default=None, help="Output chunk size in KB")
+    p_merge.add_argument(
+        "--on-conflict",
+        default="error",
+        choices=["error", "overwrite", "prefix"],
+        help="File path conflict strategy across archives",
+    )
+
+    p_split = sub.add_parser("split")
+    p_split.add_argument("archive", help="Path to index .pcat file to split")
+    p_split.add_argument("-o", "--output", default=None, help="Output directory for split .pcat modules")
+    p_split.add_argument("--key", default=None, help="Obfuscation key (defaults to config)")
+    p_split.add_argument("--per-file", action="store_true", help="Create one .pcat module per packed file")
+    p_split.add_argument("--parts", type=int, default=None, help="Target number of split modules")
+
+    sub.add_parser("plugins")
+    p_plugin = sub.add_parser("plugin")
+    pl_sub = p_plugin.add_subparsers(dest="plugin_action")
+    pl_sub.add_parser("list")
+    p_pl_init = pl_sub.add_parser("init")
+    p_pl_init.add_argument("name", help="New plugin name")
+    p_pl_init.add_argument("-o", "--output", default=None, help="Target plugins folder")
+
     p_run = sub.add_parser("run")
     p_run.add_argument("archive", help="Path to index .pcat file")
     p_run.add_argument("--key", default=None, help="Obfuscation key (defaults to config)")
     p_run.add_argument("--entry", default=None, help="Override entry point file")
     p_run.add_argument("extra_args", nargs=argparse.REMAINDER, help="Arguments passed to script")
+
     p_unpack = sub.add_parser("unpack")
     p_unpack.add_argument("archive", help="Path to index .pcat file")
     p_unpack.add_argument("-o", "--output", default=None, help="Destination directory")
     p_unpack.add_argument("--key", default=None, help="Obfuscation key (defaults to config)")
+
     p_info = sub.add_parser("info")
     p_info.add_argument("archive", help="Path to index .pcat file")
     p_info.add_argument("--key", default=None, help="Obfuscation key (defaults to config)")
+
     p_box = sub.add_parser("box")
     box_sub = p_box.add_subparsers(dest="box_action")
     p_box_up = box_sub.add_parser("up")
     p_box_up.add_argument("source", help="Project directory or .pcat archive")
     p_box_up.add_argument("--key", default=None, help="Obfuscation key for .pcat")
     p_box_up.add_argument("--venv", action="store_true", help="Create isolated venv and install requirements.txt")
+
     p_box_run = box_sub.add_parser("run")
     p_box_run.add_argument("source", help="Project directory or .pcat archive")
     p_box_run.add_argument("--key", default=None, help="Obfuscation key for .pcat")
     p_box_run.add_argument("--venv", action="store_true", help="Create isolated venv and install requirements.txt")
     p_box_run.add_argument("--keep", action="store_true", help="Keep workspace copy after run")
     p_box_run.add_argument("extra_args", nargs=argparse.REMAINDER, help="Arguments passed to entry")
+
     box_sub.add_parser("ps")
     p_box_logs = box_sub.add_parser("logs")
     p_box_logs.add_argument("target", help="Box ID or name")
@@ -171,6 +283,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_box_rm = box_sub.add_parser("rm")
     p_box_rm.add_argument("target", help="Box ID or name")
     p_box_rm.add_argument("--force", action="store_true", help="Force stop and remove running box")
+
     p_cfg = sub.add_parser("config")
     cfg_sub = p_cfg.add_subparsers(dest="cfg_action")
     cfg_sub.add_parser("show")
@@ -186,7 +299,18 @@ def _build_parser() -> argparse.ArgumentParser:
     p_tpl_rm = tpl_sub.add_parser("remove")
     p_tpl_rm.add_argument("name")
     cfg_sub.add_parser("reset")
+
+    # Register dynamic commands provided by loaded plugins
+    mgr = get_plugin_manager()
+    for cmd_name, reg_cmd in sorted(mgr.commands.items()):
+        if cmd_name in BUILTIN_COMMANDS:
+            continue
+        p_ext = sub.add_parser(cmd_name, help=reg_cmd.help)
+        if reg_cmd.parser_setup is not None:
+            reg_cmd.parser_setup(p_ext)
+
     return parser
+
 
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
@@ -220,29 +344,118 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as exc:
             print(f"[ERR] {exc}")
             return 1
-    if args[0] in ("pack", "run", "unpack", "info", "box", "config"):
+
+    mgr = get_plugin_manager()
+    known_cmds = BUILTIN_COMMANDS + tuple(mgr.commands.keys())
+    if args[0] in known_cmds:
         parser = _build_parser()
         try:
             ns = parser.parse_args(args)
         except SystemExit as exc:
             return exc.code if isinstance(exc.code, int) else 0
         try:
+            if ns.command == "plugins":
+                return _print_plugins()
+
+            if ns.command == "plugin":
+                if ns.plugin_action in (None, "list"):
+                    return _print_plugins()
+                if ns.plugin_action == "init":
+                    out_d = Path(ns.output) if ns.output else None
+                    created = create_plugin_template(ns.name, out_dir=out_d)
+                    print(f"[PLUGIN CREATED] {created}")
+                    return 0
+                print("[ERR] Usage: pcat plugin {list|init <name>}")
+                return 1
+
+            if ns.command == "profiles" or (ns.command == "pack" and ns.list_profiles):
+                return _print_profiles()
+
             if ns.command == "pack":
-                res = pack_project(
+                if not ns.source:
+                    print("[ERR] Source path is required for 'pcat pack <source>'")
+                    return 1
+                exec_flag: bool | None = False if ns.data_only else None
+                res, used_profile = pack_with_profile(
                     source_path=ns.source,
+                    profile_name=ns.profile,
                     output_base=ns.output,
                     key=ns.key,
                     chunk_size_kb=ns.chunk_kb,
                     entry_point=ns.entry,
-                    executable=not ns.data_only,
+                    executable=exec_flag,
                 )
                 print(f"[PACKED] Index      : {res.index_path}")
+                if used_profile:
+                    print(f"[PACKED] Profile    : {used_profile}")
                 print(f"[PACKED] Modules    : {len(res.chunk_paths)} file(s)")
                 print(f"[PACKED] Files      : {res.file_count}")
                 print(f"[PACKED] Executable : {'yes' if res.executable else 'no (data-only)'}")
                 print(f"[PACKED] Entry point: {res.entry_point or '-'}")
                 print(f"[PACKED] Size       : {res.raw_bytes} B -> {res.packed_bytes} B")
                 return 0
+
+            if ns.command == "inspect":
+                rep = inspect_archive(ns.archive, key=ns.key)
+                if ns.json:
+                    print(json.dumps(rep.to_dict(), ensure_ascii=False, indent=2))
+                    return 0 if rep.ok else 1
+                print(f"Archive     : {rep.index_path}")
+                print(f"Project     : {rep.project}")
+                print(f"Profile     : {rep.profile or '-'}")
+                print(f"Executable  : {'yes' if rep.executable else 'no (data-only)'}")
+                print(f"Entry point : {rep.entry_point or '-'}")
+                print(
+                    f"Sizes       : raw={rep.raw_bytes} B | compressed={rep.compressed_bytes} B | "
+                    f"index={rep.index_bytes} B | chunks={rep.chunks_total_bytes} B"
+                )
+                print(f"Integrity   : {'OK' if rep.ok else 'FAILED'}")
+                print(f"Chunks ({len(rep.chunks)}):")
+                for c in rep.chunks:
+                    print(
+                        f"  #{c['index']:03d} {c['file']:<28} "
+                        f"manifest={c['manifest_size']} B disk={c['disk_size']} B "
+                        f"[{c['status']}] sha256={c['sha256'][:12]}..."
+                    )
+                print(f"Files ({len(rep.files)}):")
+                for f_item in rep.files:
+                    print(
+                        f"  - {f_item['path']:<32} {f_item['size']:>7} B "
+                        f"[{f_item['status']}] sha256={f_item['sha256'][:12]}..."
+                    )
+                if rep.issues:
+                    print("Issues:")
+                    for issue in rep.issues:
+                        print(f"  [ERR] {issue}")
+                return 0 if rep.ok else 1
+
+            if ns.command == "merge":
+                res = merge_archives(
+                    archive_paths=ns.archives,
+                    output_base=ns.output,
+                    key=ns.key,
+                    chunk_size_kb=ns.chunk_kb,
+                    on_conflict=ns.on_conflict,
+                )
+                print(f"[MERGED] Index      : {res.index_path}")
+                print(f"[MERGED] Modules    : {len(res.chunk_paths)} file(s)")
+                print(f"[MERGED] Files      : {res.file_count}")
+                print(f"[MERGED] Size       : {res.raw_bytes} B -> {res.packed_bytes} B")
+                return 0
+
+            if ns.command == "split":
+                parts = split_archive(
+                    index_file=ns.archive,
+                    output_dir=ns.output,
+                    key=ns.key,
+                    per_file=ns.per_file,
+                    num_parts=ns.parts,
+                )
+                print(f"[SPLIT] Created {len(parts)} module bundle(s):")
+                for p_res in parts:
+                    print(f"  - {p_res.index_path} ({p_res.file_count} file(s), {p_res.packed_bytes} B)")
+                return 0
+
             if ns.command == "run":
                 forwarded = list(ns.extra_args)
                 if forwarded and forwarded[0] == "--":
@@ -354,12 +567,17 @@ def main(argv: list[str] | None = None) -> int:
                     for k, v in cfg.to_dict().items():
                         print(f"  {k} = {v}")
                     return 0
+
+            if ns.command in mgr.commands:
+                return int(mgr.commands[ns.command].handler(ns))
         except Exception as exc:
             print(f"[ERR] {exc}")
             return 1
+
     print(f"Unknown argument: {' '.join(args)}")
     print("Use 'pcat -h' or 'pcat --help' to see available commands.")
     return 1
+
 
 if __name__ == "__main__":
     raise SystemExit(main())

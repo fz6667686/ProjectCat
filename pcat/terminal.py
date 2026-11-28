@@ -1,5 +1,6 @@
 # pcat/terminal.py
 from __future__ import annotations
+
 import asyncio
 import ctypes
 import math
@@ -11,6 +12,8 @@ import sys
 import tempfile
 import threading
 from dataclasses import dataclass, field
+from pathlib import Path
+
 from prompt_toolkit.application import Application
 from prompt_toolkit.buffer import Buffer
 from prompt_toolkit.filters import Condition
@@ -29,7 +32,9 @@ from prompt_toolkit.layout import (
 from prompt_toolkit.layout.controls import FormattedTextControl
 from prompt_toolkit.styles import Style
 from prompt_toolkit.widgets import TextArea
+
 from pcat.config import load_config, save_config
+
 
 def _decode_windows_output(data: bytes) -> str:
     if not data:
@@ -43,6 +48,7 @@ def _decode_windows_output(data: bytes) -> str:
             continue
     return data.decode("cp866", errors="replace")
 
+
 def _decode_bytes_utf8_first(data: bytes) -> str:
     if not data:
         return ""
@@ -54,6 +60,7 @@ def _decode_bytes_utf8_first(data: bytes) -> str:
         except UnicodeDecodeError:
             continue
     return data.decode("cp866", errors="replace")
+
 
 def _close_parent_console_windows() -> None:
     try:
@@ -75,6 +82,7 @@ def _close_parent_console_windows() -> None:
             )
     except Exception:
         pass
+
 
 def _get_clipboard_text() -> str:
     if platform.system().lower().startswith("win"):
@@ -124,6 +132,7 @@ def _get_clipboard_text() -> str:
             pass
     return ""
 
+
 def _toggle_console_fullscreen_state(is_fullscreen: bool) -> bool:
     if not platform.system().lower().startswith("win"):
         return is_fullscreen
@@ -141,6 +150,7 @@ def _toggle_console_fullscreen_state(is_fullscreen: bool) -> bool:
         return target_is_fs
     except Exception:
         return is_fullscreen
+
 
 @dataclass
 class SimpleEditorState:
@@ -321,6 +331,7 @@ class SimpleEditorState:
         tokens.append(("class:vim-status", hint))
         return FormattedText(tokens)
 
+
 @dataclass
 class TerminalPane:
     pane_id: int
@@ -334,7 +345,7 @@ class TerminalPane:
     editor: SimpleEditorState = field(default_factory=SimpleEditorState)
     running_proc: subprocess.Popen | None = None
     box_client: socket.socket | None = None
-    awaiting_input: bool = False
+    box_label: str = ""
     input_area: TextArea = field(init=False)
     output_control: FormattedTextControl = field(init=False)
     output_window: Window = field(init=False)
@@ -347,7 +358,7 @@ class TerminalPane:
             self.title = f"Tab #{self.pane_id}"
         self.history.append(f"[Pane #{self.pane_id}] cwd: {self.cwd}")
         self.history.append(
-            "Commands: edit <file>, cd <path>, attach <box>, ps <cmd>, cmd <cmd>, clear | Ctrl+I in editor: s, sq, q, py/rbp"
+            "Commands: edit <file>, cd <path>, attach <box>, detach, ps <cmd>, cmd <cmd>, clear"
         )
         self.output_control = FormattedTextControl(
             text=self._render_output,
@@ -374,8 +385,8 @@ class TerminalPane:
         )
 
     def _render_prompt(self) -> FormattedText:
-        if self.awaiting_input:
-            return FormattedText([("class:cmd", f"#{self.pane_id} [INPUT]> ")])
+        if self.box_client is not None:
+            return FormattedText([("class:cmd", f"#{self.pane_id} [BOX:{self.box_label}]> ")])
         if self.editor.active:
             return FormattedText([("class:meta", f"#{self.pane_id} [{self.editor.mode}]> ")])
         return FormattedText([("class:out", f"#{self.pane_id}> ")])
@@ -387,6 +398,18 @@ class TerminalPane:
             except Exception:
                 pass
 
+    def detach_box(self) -> None:
+        if self.box_client is not None:
+            try:
+                self.box_client.close()
+            except Exception:
+                pass
+            self.box_client = None
+            if self.box_label:
+                self.append_line(f"[DETACHED] {self.box_label}")
+                self.box_label = ""
+            self._notify_ui()
+
     def terminate_running_proc(self) -> None:
         proc = self.running_proc
         if proc is not None and proc.poll() is None:
@@ -395,42 +418,21 @@ class TerminalPane:
             except Exception:
                 pass
         self.running_proc = None
-        
-        if self.box_client is not None:
-            try:
-                self.box_client.close()
-            except Exception:
-                pass
-            self.box_client = None
-            
-        self.awaiting_input = False
+        self.detach_box()
 
-    def send_process_input(self, line: str) -> None:
-        if self.box_client is not None:
-            try:
-                self.append_line(f"[IN] {line}")
-                self.box_client.sendall((line + "\n").encode("utf-8"))
-                self._notify_ui()
-            except Exception as exc:
-                self.append_line(f"[ERR] Failed sending input to box: {exc}")
-                self.awaiting_input = False
-                self._notify_ui()
+    def send_box_input(self, line: str) -> None:
+        if self.box_client is None:
             return
-
-        proc = self.running_proc
-        if proc is None or proc.stdin is None or proc.poll() is not None:
-            self.awaiting_input = False
-            self._notify_ui()
+        if line.strip().lower() == "detach":
+            self.detach_box()
             return
         try:
-            self.append_line(f"[IN] {line}")
-            proc.stdin.write((line + "\n").encode("utf-8"))
-            proc.stdin.flush()
+            self.append_line(f"[BOX IN] {line}")
+            self.box_client.sendall((line + "\n").encode("utf-8"))
             self._notify_ui()
         except Exception as exc:
-            self.append_line(f"[ERR] Failed sending input: {exc}")
-            self.awaiting_input = False
-            self._notify_ui()
+            self.append_line(f"[ERR] Failed sending input to box: {exc}")
+            self.detach_box()
 
     def _stream_process_async(
         self,
@@ -447,9 +449,8 @@ class TerminalPane:
             self._notify_ui()
             return
         self.append_line(start_msg)
-        self.awaiting_input = True
         if from_editor:
-            self.editor.status_msg = "Running live... type input + Enter if script waits"
+            self.editor.status_msg = "Running in background..."
         self._notify_ui()
 
         def _worker() -> None:
@@ -459,14 +460,13 @@ class TerminalPane:
                     exec_args,
                     cwd=cwd,
                     env=env,
-                    stdin=subprocess.PIPE,
+                    stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
                     bufsize=0,
                 )
                 self.running_proc = proc
                 line_buf = bytearray()
-                prompt_buf = bytearray()
                 assert proc.stdout is not None
                 while True:
                     b = proc.stdout.read(1)
@@ -479,23 +479,10 @@ class TerminalPane:
                             else _decode_windows_output(bytes(line_buf))
                         ).rstrip("\r")
                         line_buf.clear()
-                        prompt_buf.clear()
                         self.append_line(decoded)
                         self._notify_ui()
                     else:
                         line_buf.extend(b)
-                        prompt_buf.extend(b)
-                        if b in (b":", b"?", b">"):
-                            partial = (
-                                _decode_bytes_utf8_first(bytes(prompt_buf))
-                                if from_editor or not is_windows
-                                else _decode_windows_output(bytes(prompt_buf))
-                            )
-                            if partial.strip():
-                                self.awaiting_input = True
-                                if from_editor:
-                                    self.editor.status_msg = f"Waiting input: {partial.strip()}"
-                                self._notify_ui()
                 if line_buf:
                     tail_txt = (
                         _decode_bytes_utf8_first(bytes(line_buf))
@@ -505,14 +492,12 @@ class TerminalPane:
                     self.append_line(tail_txt)
                 code = proc.wait()
                 self.running_proc = None
-                self.awaiting_input = False
                 self.append_line(f"[{done_prefix} DONE] exit={code}")
                 if from_editor:
                     self.editor.status_msg = f"Python finished (exit={code})"
                 self._notify_ui()
             except Exception as exc:
                 self.running_proc = None
-                self.awaiting_input = False
                 self.append_line(f"[ERR] {done_prefix} failed: {exc}")
                 if from_editor:
                     self.editor.status_msg = f"Run error: {exc}"
@@ -651,9 +636,16 @@ class TerminalPane:
         for line in visible:
             if line.startswith("[ERR]"):
                 tokens.append(("class:err", line + "\n"))
-            elif line.startswith("[Pane #") or line.startswith("[PYTHON") or line.startswith("[CMD") or line.startswith("[ATTACH") or line.startswith("[BOX"):
+            elif (
+                line.startswith("[Pane #")
+                or line.startswith("[PYTHON")
+                or line.startswith("[CMD")
+                or line.startswith("[ATTACH")
+                or line.startswith("[BOX")
+                or line.startswith("[DETACH")
+            ):
                 tokens.append(("class:meta", line + "\n"))
-            elif line.startswith("$ ") or line.startswith("[IN] "):
+            elif line.startswith("$ ") or line.startswith("[BOX IN] "):
                 tokens.append(("class:cmd", line + "\n"))
             else:
                 tokens.append(("class:out", line + "\n"))
@@ -667,34 +659,51 @@ class TerminalPane:
 
     def attach_to_box(self, identifier: str) -> None:
         from pcat.box import box_ps
+
         records = box_ps()
         rec = None
         for r in records:
             if r.box_id == identifier or r.box_id.startswith(identifier) or r.name == identifier:
                 rec = r
                 break
-        
+
         if rec is None:
             self.append_line(f"[ERR] Box not found: '{identifier}'")
+            self._notify_ui()
             return
-        
+
         if rec.status != "running" or not rec.console_port:
-            self.append_line(f"[ERR] Box '{rec.box_id}' is not running or has no console port.")
+            self.append_line(f"[ERR] Box '{rec.box_id}' ({rec.name}) is not running or has no console port.")
+            self._notify_ui()
             return
-        
+
+        self.detach_box()
+
+        for label, log_str in (("stdout", rec.stdout_log), ("stderr", rec.stderr_log)):
+            if log_str and Path(log_str).is_file():
+                try:
+                    tail_lines = Path(log_str).read_text(encoding="utf-8", errors="replace").splitlines()[-25:]
+                    if tail_lines:
+                        self.append_line(f"[BOX {label} tail]")
+                        for ln in tail_lines:
+                            self.append_line(ln)
+                except Exception:
+                    pass
+
         self.append_line(f"[ATTACH] Connecting to box {rec.box_id} ({rec.name}) @ 127.0.0.1:{rec.console_port}...")
-        
+        self._notify_ui()
+
         def _reader() -> None:
             try:
                 client = socket.create_connection(("127.0.0.1", rec.console_port), timeout=2)
-                client.settimeout(0.5)
+                client.settimeout(0.2)
                 self.box_client = client
-                self.append_line(f"[ATTACHED] Box {rec.box_id} ({rec.name}). Type input below and press Enter.")
-                self.awaiting_input = True
+                self.box_label = f"{rec.name}:{rec.box_id[:6]}"
+                self.append_line(f"[ATTACHED] Box {rec.box_id} ({rec.name}). Type 'detach' to disconnect.")
                 self._notify_ui()
-                
+
                 buf = bytearray()
-                while True:
+                while self.box_client is client:
                     try:
                         data = client.recv(4096)
                         if not data:
@@ -709,27 +718,28 @@ class TerminalPane:
                         continue
                     except OSError:
                         break
-                
+
                 if buf:
                     decoded = buf.decode("utf-8", errors="replace").rstrip("\r")
                     if decoded:
                         self.append_line(decoded)
                         self._notify_ui()
-                        
-                self.append_line(f"[DETACHED] Box {rec.box_id} exited or disconnected.")
-                self.awaiting_input = False
-                self.box_client = None
-                self._notify_ui()
+
+                if self.box_client is client:
+                    self.append_line(f"[DETACHED] Box {rec.box_id} exited or disconnected.")
+                    self.box_client = None
+                    self.box_label = ""
+                    self._notify_ui()
                 try:
                     client.close()
                 except OSError:
                     pass
             except Exception as e:
                 self.append_line(f"[ERR] Attach failed: {e}")
-                self.awaiting_input = False
                 self.box_client = None
+                self.box_label = ""
                 self._notify_ui()
-        
+
         threading.Thread(target=_reader, daemon=True).start()
 
     def execute(self, raw_cmd: str) -> None:
@@ -746,6 +756,9 @@ class TerminalPane:
             return
         if cmd == "pwd":
             self.append_line(self.cwd)
+            return
+        if cmd == "detach":
+            self.detach_box()
             return
         if cmd == "edit" or cmd.startswith("edit ") or cmd == "vim" or cmd.startswith("vim "):
             parts = cmd.split(maxsplit=1)
@@ -802,6 +815,7 @@ class TerminalPane:
             done_prefix="CMD",
             from_editor=False,
         )
+
 
 class ProjectCatTerminalApp:
     def __init__(self, version: str) -> None:
@@ -899,6 +913,14 @@ class ProjectCatTerminalApp:
         except Exception:
             pass
 
+    def _start_ui_ticker(self, stop_event: threading.Event) -> None:
+        def _tick() -> None:
+            while not stop_event.is_set():
+                self._invalidate_safe()
+                stop_event.wait(0.05)
+
+        threading.Thread(target=_tick, daemon=True).start()
+
     def _current_pane(self) -> TerminalPane:
         return self.panes[self.active_index]
 
@@ -910,11 +932,8 @@ class ProjectCatTerminalApp:
                 return True
             text = buf.text
             buf.reset()
-            if pane.running_proc is not None and pane.running_proc.poll() is None:
-                pane.send_process_input(text)
-                return True
             if pane.box_client is not None:
-                pane.send_process_input(text)
+                pane.send_box_input(text)
                 return True
             if pane.editor.active:
                 if pane.editor.mode == "CMD":
@@ -1274,6 +1293,8 @@ class ProjectCatTerminalApp:
         loop = asyncio.new_event_loop()
         self._loop = loop
         asyncio.set_event_loop(loop)
+        stop_ticker = threading.Event()
+
         self.app = Application(
             layout=self.layout,
             key_bindings=self.kb,
@@ -1282,9 +1303,11 @@ class ProjectCatTerminalApp:
             mouse_support=False,
         )
         self._focus_active_pane()
+        self._start_ui_ticker(stop_ticker)
         try:
             self.app.run()
         finally:
+            stop_ticker.set()
             self._loop = None
             try:
                 loop.close()
@@ -1292,6 +1315,7 @@ class ProjectCatTerminalApp:
                 pass
         if self.kill_parent_on_exit and platform.system().lower().startswith("win"):
             _close_parent_console_windows()
+
 
 def run_project_cat_terminal(version: str = "0.2.0") -> None:
     ProjectCatTerminalApp(version=version).run()
