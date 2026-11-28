@@ -1,0 +1,2 @@
+[console_scripts]
+pcat = pcat.cli:main

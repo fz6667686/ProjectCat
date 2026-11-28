@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "projectcats"
+version = "0.2.0"
+description = "ProjectCats CLI and multitasking Project Cat Terminal"
+requires-python = ">=3.10"
+dependencies = [
+    "prompt_toolkit>=3.0.43",
+]
+
+[project.scripts]
+pcat = "pcat.cli:main"

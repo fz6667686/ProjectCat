@@ -1,0 +1,10 @@
+pyproject.toml
+pcat/__init__.py
+pcat/cli.py
+pcat/terminal.py
+projectcats.egg-info/PKG-INFO
+projectcats.egg-info/SOURCES.txt
+projectcats.egg-info/dependency_links.txt
+projectcats.egg-info/entry_points.txt
+projectcats.egg-info/requires.txt
+projectcats.egg-info/top_level.txt

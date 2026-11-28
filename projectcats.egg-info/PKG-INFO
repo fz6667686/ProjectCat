@@ -1,0 +1,6 @@
+Metadata-Version: 2.4
+Name: projectcats
+Version: 0.2.0
+Summary: ProjectCats CLI and multitasking Project Cat Terminal
+Requires-Python: >=3.10
+Requires-Dist: prompt_toolkit>=3.0.43
