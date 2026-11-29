@@ -709,7 +709,7 @@ def main(argv: list[str] | None = None) -> int:
                     )
                     print(f"[SERV STARTED] {rec.serv_id} ({rec.name}) @ {rec.host}:{rec.port} PID={rec.pid}")
                     return 0
-                    if ns.serv_action == "del":
+                if ns.serv_action == "del":
                     ok = serv_delete(
                         ns.target,
                         assume_yes=ns.yes,
