@@ -1,4 +1,3 @@
-# pcat/terminal.py
 from __future__ import annotations
 
 import asyncio
@@ -6,13 +5,11 @@ import ctypes
 import math
 import os
 import platform
-import socket
 import subprocess
 import sys
 import tempfile
 import threading
 from dataclasses import dataclass, field
-from pathlib import Path
 
 from prompt_toolkit.application import Application
 from prompt_toolkit.buffer import Buffer
@@ -34,6 +31,7 @@ from prompt_toolkit.styles import Style
 from prompt_toolkit.widgets import TextArea
 
 from pcat.config import load_config, save_config
+from pcat.serv import _find_serv, _refresh_serv_statuses, _load_serv_state, _send_rpc, serv_exec, serv_ps, serv_start, serv_stop
 
 
 def _decode_windows_output(data: bytes) -> str:
@@ -159,6 +157,7 @@ class SimpleEditorState:
     lines: list[str] = field(default_factory=lambda: [""])
     row: int = 0
     col: int = 0
+    h_scroll: int = 0
     mode: str = "EDIT"  # "EDIT" or "CMD"
     status_msg: str = ""
     dirty: bool = False
@@ -176,6 +175,7 @@ class SimpleEditorState:
             self.status_msg = f'New file "{os.path.basename(abs_path)}"'
         self.row = 0
         self.col = 0
+        self.h_scroll = 0
         self.mode = "EDIT"
         self.dirty = False
         self.active = True
@@ -183,6 +183,7 @@ class SimpleEditorState:
     def close(self) -> None:
         self.active = False
         self.mode = "EDIT"
+        self.h_scroll = 0
         self.status_msg = ""
 
     def toggle_mode(self) -> str:
@@ -210,9 +211,17 @@ class SimpleEditorState:
             self.status_msg = f"Save error: {exc}"
             return False
 
+    def _sync_h_scroll(self, width: int = 72) -> None:
+        win_w = max(16, width)
+        if self.col < self.h_scroll:
+            self.h_scroll = self.col
+        elif self.col >= self.h_scroll + win_w:
+            self.h_scroll = self.col - win_w + 1
+
     def _clamp_cursor(self) -> None:
         self.row = max(0, min(self.row, len(self.lines) - 1))
         self.col = max(0, min(self.col, len(self.lines[self.row])))
+        self._sync_h_scroll()
 
     def move_left(self) -> None:
         if self.col > 0:
@@ -220,6 +229,7 @@ class SimpleEditorState:
         elif self.row > 0:
             self.row -= 1
             self.col = len(self.lines[self.row])
+        self._sync_h_scroll()
 
     def move_right(self) -> None:
         if self.col < len(self.lines[self.row]):
@@ -227,6 +237,7 @@ class SimpleEditorState:
         elif self.row + 1 < len(self.lines):
             self.row += 1
             self.col = 0
+        self._sync_h_scroll()
 
     def move_up(self) -> None:
         if self.row > 0:
@@ -238,16 +249,25 @@ class SimpleEditorState:
             self.row += 1
             self._clamp_cursor()
 
+    def move_home(self) -> None:
+        self.col = 0
+        self._sync_h_scroll()
+
+    def move_end(self) -> None:
+        self.col = len(self.lines[self.row])
+        self._sync_h_scroll()
+
     def insert_char(self, ch: str) -> None:
         line = self.lines[self.row]
         self.lines[self.row] = line[: self.col] + ch + line[self.col :]
         self.col += len(ch)
         self.dirty = True
+        self._sync_h_scroll()
 
     def insert_text(self, text: str) -> None:
         if not text:
             return
-        normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+        normalized = text.replace("\r\n", "\n").replace("\r", "\n").replace("\t", "    ")
         parts = normalized.split("\n")
         line = self.lines[self.row]
         before = line[: self.col]
@@ -265,6 +285,7 @@ class SimpleEditorState:
             self.row = self.row + 1 + len(middle)
             self.col = len(parts[-1])
         self.dirty = True
+        self._sync_h_scroll()
 
     def insert_newline(self) -> None:
         line = self.lines[self.row]
@@ -275,6 +296,7 @@ class SimpleEditorState:
         self.row += 1
         self.col = 0
         self.dirty = True
+        self._sync_h_scroll()
 
     def backspace(self) -> None:
         if self.col > 0:
@@ -288,6 +310,7 @@ class SimpleEditorState:
             self.row -= 1
             self.col = prev_len
             self.dirty = True
+        self._sync_h_scroll()
 
     def delete_forward(self) -> None:
         line = self.lines[self.row]
@@ -297,6 +320,7 @@ class SimpleEditorState:
         elif self.row + 1 < len(self.lines):
             self.lines[self.row] = line + self.lines.pop(self.row + 1)
             self.dirty = True
+        self._sync_h_scroll()
 
     def render(self) -> FormattedText:
         tokens: list[tuple[str, str]] = []
@@ -307,23 +331,25 @@ class SimpleEditorState:
             f"Ln {self.row + 1}/{len(self.lines)}, Col {self.col + 1}\n"
         )
         tokens.append(("class:vim-header", top_bar))
-        view_height = 22
+        view_height = 20
+        view_width = 72
         start_row = max(0, min(self.row - view_height // 2, max(0, len(self.lines) - view_height)))
         end_row = min(len(self.lines), start_row + view_height)
         for r in range(start_row, end_row):
             line = self.lines[r]
             lineno = f"{r + 1:4d} "
             tokens.append(("class:vim-lineno", lineno))
+            sliced = line[self.h_scroll : self.h_scroll + view_width]
             if r == self.row:
-                c_idx = min(self.col, len(line))
-                before = line[:c_idx]
-                cursor_ch = line[c_idx : c_idx + 1] if c_idx < len(line) else " "
-                after = line[c_idx + 1 :] if c_idx < len(line) else ""
+                c_idx = max(0, min(self.col - self.h_scroll, len(sliced)))
+                before = sliced[:c_idx]
+                cursor_ch = sliced[c_idx : c_idx + 1] if c_idx < len(sliced) else " "
+                after = sliced[c_idx + 1 :] if c_idx < len(sliced) else ""
                 tokens.append(("class:vim-text", before))
                 tokens.append(("class:vim-cursor", cursor_ch))
                 tokens.append(("class:vim-text", after + "\n"))
             else:
-                tokens.append(("class:vim-text", line + "\n"))
+                tokens.append(("class:vim-text", sliced + "\n"))
         hint = (
             self.status_msg
             or "Ctrl+I: EDIT <-> CMD | CMD: s, sq, q, py/python/runbypython/rbp"
@@ -344,8 +370,8 @@ class TerminalPane:
     scroll_offset: int = 0
     editor: SimpleEditorState = field(default_factory=SimpleEditorState)
     running_proc: subprocess.Popen | None = None
-    box_client: socket.socket | None = None
-    box_label: str = ""
+    attached_serv_id: str = ""
+    attached_serv_label: str = ""
     input_area: TextArea = field(init=False)
     output_control: FormattedTextControl = field(init=False)
     output_window: Window = field(init=False)
@@ -358,7 +384,7 @@ class TerminalPane:
             self.title = f"Tab #{self.pane_id}"
         self.history.append(f"[Pane #{self.pane_id}] cwd: {self.cwd}")
         self.history.append(
-            "Commands: edit <file>, cd <path>, attach <box>, detach, ps <cmd>, cmd <cmd>, clear"
+            "Commands: edit <file>, cd <path>, ps <cmd>, cmd <cmd>, serv-start/connect/exec/ps/stop, clear"
         )
         self.output_control = FormattedTextControl(
             text=self._render_output,
@@ -366,7 +392,7 @@ class TerminalPane:
         )
         self.output_window = Window(
             content=self.output_control,
-            wrap_lines=True,
+            wrap_lines=False,
             height=Dimension(min=3, weight=1),
         )
         self.input_area = TextArea(
@@ -385,8 +411,8 @@ class TerminalPane:
         )
 
     def _render_prompt(self) -> FormattedText:
-        if self.box_client is not None:
-            return FormattedText([("class:cmd", f"#{self.pane_id} [BOX:{self.box_label}]> ")])
+        if self.attached_serv_id:
+            return FormattedText([("class:cmd", f"#{self.pane_id} [SERV:{self.attached_serv_label}]> ")])
         if self.editor.active:
             return FormattedText([("class:meta", f"#{self.pane_id} [{self.editor.mode}]> ")])
         return FormattedText([("class:out", f"#{self.pane_id}> ")])
@@ -398,16 +424,33 @@ class TerminalPane:
             except Exception:
                 pass
 
-    def detach_box(self) -> None:
-        if self.box_client is not None:
-            try:
-                self.box_client.close()
-            except Exception:
-                pass
-            self.box_client = None
-            if self.box_label:
-                self.append_line(f"[DETACHED] {self.box_label}")
-                self.box_label = ""
+    def disconnect_serv(self) -> None:
+        if self.attached_serv_id:
+            lbl = self.attached_serv_label or self.attached_serv_id
+            self.attached_serv_id = ""
+            self.attached_serv_label = ""
+            self.append_line(f"[SERV DISCONNECTED] {lbl}")
+            self._notify_ui()
+
+    def connect_serv(self, identifier: str) -> None:
+        try:
+            records = _refresh_serv_statuses(_load_serv_state())
+            rec = _find_serv(records, identifier)
+            if rec.status != "running":
+                self.append_line(f"[ERR] Server '{rec.serv_id}' ({rec.name}) is not running.")
+                self._notify_ui()
+                return
+            ping = _send_rpc(rec.host, rec.port, {"op": "ping"}, timeout=2.0)
+            if not ping.get("ok"):
+                self.append_line(f"[ERR] Server unreachable: {ping}")
+                self._notify_ui()
+                return
+            self.attached_serv_id = rec.serv_id
+            self.attached_serv_label = f"{rec.name}:{rec.serv_id[:6]}"
+            self.append_line(f"[SERV CONNECTED] {self.attached_serv_label} @ {rec.host}:{rec.port}")
+            self._notify_ui()
+        except Exception as exc:
+            self.append_line(f"[ERR] serv-connect failed: {exc}")
             self._notify_ui()
 
     def terminate_running_proc(self) -> None:
@@ -418,21 +461,7 @@ class TerminalPane:
             except Exception:
                 pass
         self.running_proc = None
-        self.detach_box()
-
-    def send_box_input(self, line: str) -> None:
-        if self.box_client is None:
-            return
-        if line.strip().lower() == "detach":
-            self.detach_box()
-            return
-        try:
-            self.append_line(f"[BOX IN] {line}")
-            self.box_client.sendall((line + "\n").encode("utf-8"))
-            self._notify_ui()
-        except Exception as exc:
-            self.append_line(f"[ERR] Failed sending input to box: {exc}")
-            self.detach_box()
+        self.disconnect_serv()
 
     def _stream_process_async(
         self,
@@ -640,12 +669,10 @@ class TerminalPane:
                 line.startswith("[Pane #")
                 or line.startswith("[PYTHON")
                 or line.startswith("[CMD")
-                or line.startswith("[ATTACH")
-                or line.startswith("[BOX")
-                or line.startswith("[DETACH")
+                or line.startswith("[SERV")
             ):
                 tokens.append(("class:meta", line + "\n"))
-            elif line.startswith("$ ") or line.startswith("[BOX IN] "):
+            elif line.startswith("$ "):
                 tokens.append(("class:cmd", line + "\n"))
             else:
                 tokens.append(("class:out", line + "\n"))
@@ -657,96 +684,27 @@ class TerminalPane:
                 self.history.append(part)
             self.scroll_offset = 0
 
-    def attach_to_box(self, identifier: str) -> None:
-        from pcat.box import box_ps
-
-        records = box_ps()
-        rec = None
-        for r in records:
-            if r.box_id == identifier or r.box_id.startswith(identifier) or r.name == identifier:
-                rec = r
-                break
-
-        if rec is None:
-            self.append_line(f"[ERR] Box not found: '{identifier}'")
-            self._notify_ui()
-            return
-
-        if rec.status != "running" or not rec.console_port:
-            self.append_line(f"[ERR] Box '{rec.box_id}' ({rec.name}) is not running or has no console port.")
-            self._notify_ui()
-            return
-
-        self.detach_box()
-
-        for label, log_str in (("stdout", rec.stdout_log), ("stderr", rec.stderr_log)):
-            if log_str and Path(log_str).is_file():
-                try:
-                    tail_lines = Path(log_str).read_text(encoding="utf-8", errors="replace").splitlines()[-25:]
-                    if tail_lines:
-                        self.append_line(f"[BOX {label} tail]")
-                        for ln in tail_lines:
-                            self.append_line(ln)
-                except Exception:
-                    pass
-
-        self.append_line(f"[ATTACH] Connecting to box {rec.box_id} ({rec.name}) @ 127.0.0.1:{rec.console_port}...")
-        self._notify_ui()
-
-        def _reader() -> None:
-            try:
-                client = socket.create_connection(("127.0.0.1", rec.console_port), timeout=2)
-                client.settimeout(0.2)
-                self.box_client = client
-                self.box_label = f"{rec.name}:{rec.box_id[:6]}"
-                self.append_line(f"[ATTACHED] Box {rec.box_id} ({rec.name}). Type 'detach' to disconnect.")
-                self._notify_ui()
-
-                buf = bytearray()
-                while self.box_client is client:
-                    try:
-                        data = client.recv(4096)
-                        if not data:
-                            break
-                        buf.extend(data)
-                        while b"\n" in buf:
-                            line, buf = buf.split(b"\n", 1)
-                            decoded = line.decode("utf-8", errors="replace").rstrip("\r")
-                            self.append_line(decoded)
-                            self._notify_ui()
-                    except socket.timeout:
-                        continue
-                    except OSError:
-                        break
-
-                if buf:
-                    decoded = buf.decode("utf-8", errors="replace").rstrip("\r")
-                    if decoded:
-                        self.append_line(decoded)
-                        self._notify_ui()
-
-                if self.box_client is client:
-                    self.append_line(f"[DETACHED] Box {rec.box_id} exited or disconnected.")
-                    self.box_client = None
-                    self.box_label = ""
-                    self._notify_ui()
-                try:
-                    client.close()
-                except OSError:
-                    pass
-            except Exception as e:
-                self.append_line(f"[ERR] Attach failed: {e}")
-                self.box_client = None
-                self.box_label = ""
-                self._notify_ui()
-
-        threading.Thread(target=_reader, daemon=True).start()
-
     def execute(self, raw_cmd: str) -> None:
         cmd = raw_cmd.strip()
         if not cmd:
             return
         self.record_command(cmd)
+
+        if self.attached_serv_id:
+            if cmd in ("serv-disconnect", ":quit", "detach"):
+                self.append_line(f"$ {cmd}")
+                self.disconnect_serv()
+                return
+            self.append_line(f"[SERV {self.attached_serv_label}] $ {cmd}")
+            try:
+                res = serv_exec(self.attached_serv_id, cmd)
+                if res.get("output"):
+                    self.append_line(str(res["output"]))
+                self.append_line(f"[SERV EXIT] code={res.get('exit_code', -1)}")
+            except Exception as exc:
+                self.append_line(f"[ERR] {exc}")
+            return
+
         self.append_line(f"$ {cmd}")
         if cmd in ("clear", "cls"):
             with self._io_lock:
@@ -757,8 +715,48 @@ class TerminalPane:
         if cmd == "pwd":
             self.append_line(self.cwd)
             return
-        if cmd == "detach":
-            self.detach_box()
+        if cmd == "serv-ps":
+            rows = serv_ps()
+            if not rows:
+                self.append_line("No mini-servers found.")
+            for r in rows:
+                self.append_line(f"{r.serv_id:<11} {r.name:<16} {r.status:<8} {r.host}:{r.port} PID={r.pid or '-'}")
+            return
+        if cmd == "serv-start" or cmd.startswith("serv-start "):
+            parts = cmd.split(maxsplit=1)
+            src = parts[1].strip().strip('"').strip("'") if len(parts) > 1 else None
+            if src:
+                src = os.path.abspath(os.path.join(self.cwd, src))
+            try:
+                rec = serv_start(source_path=src)
+                self.append_line(f"[SERV STARTED] {rec.serv_id} ({rec.name}) @ {rec.host}:{rec.port} PID={rec.pid}")
+            except Exception as exc:
+                self.append_line(f"[ERR] {exc}")
+            return
+        if cmd.startswith("serv-connect "):
+            target = cmd.split(maxsplit=1)[1].strip()
+            self.connect_serv(target)
+            return
+        if cmd.startswith("serv-exec "):
+            rest = cmd.split(maxsplit=2)
+            if len(rest) < 3:
+                self.append_line("[ERR] Usage: serv-exec <id_or_name> <command>")
+                return
+            try:
+                res = serv_exec(rest[1].strip(), rest[2].strip())
+                if res.get("output"):
+                    self.append_line(str(res["output"]))
+                self.append_line(f"[SERV EXIT] code={res.get('exit_code', -1)}")
+            except Exception as exc:
+                self.append_line(f"[ERR] {exc}")
+            return
+        if cmd.startswith("serv-stop "):
+            target = cmd.split(maxsplit=1)[1].strip()
+            try:
+                rec = serv_stop(target)
+                self.append_line(f"[SERV STOPPED] {rec.serv_id} ({rec.name})")
+            except Exception as exc:
+                self.append_line(f"[ERR] {exc}")
             return
         if cmd == "edit" or cmd.startswith("edit ") or cmd == "vim" or cmd.startswith("vim "):
             parts = cmd.split(maxsplit=1)
@@ -769,14 +767,6 @@ class TerminalPane:
             resolved = os.path.abspath(os.path.join(self.cwd, target_file))
             self.editor.open_file(resolved)
             self.append_line(f"[EDITOR] Opened {resolved}")
-            return
-        if cmd == "attach" or cmd.startswith("attach "):
-            parts = cmd.split(maxsplit=1)
-            if len(parts) < 2 or not parts[1].strip():
-                self.append_line("[ERR] Usage: attach <box_id_or_name>")
-                return
-            target = parts[1].strip()
-            self.attach_to_box(target)
             return
         if cmd == "cd" or cmd.startswith("cd "):
             target = cmd[2:].strip().strip('"').strip("'")
@@ -790,6 +780,7 @@ class TerminalPane:
             else:
                 self.append_line(f"[ERR] Directory not found: {next_dir}")
             return
+
         is_windows = platform.system().lower().startswith("win")
         if cmd.startswith("ps "):
             ps_cmd = cmd[3:].strip()
@@ -932,9 +923,6 @@ class ProjectCatTerminalApp:
                 return True
             text = buf.text
             buf.reset()
-            if pane.box_client is not None:
-                pane.send_box_input(text)
-                return True
             if pane.editor.active:
                 if pane.editor.mode == "CMD":
                     exited = pane.execute_editor_cmd(text)
@@ -1178,6 +1166,21 @@ class ProjectCatTerminalApp:
         @kb.add("down", filter=in_editor_edit)
         def _(event) -> None:
             self._current_pane().editor.move_down()
+            event.app.invalidate()
+
+        @kb.add("home", filter=in_editor_edit)
+        def _(event) -> None:
+            self._current_pane().editor.move_home()
+            event.app.invalidate()
+
+        @kb.add("end", filter=in_editor_edit)
+        def _(event) -> None:
+            self._current_pane().editor.move_end()
+            event.app.invalidate()
+
+        @kb.add("tab", filter=in_editor_edit)
+        def _(event) -> None:
+            self._current_pane().editor.insert_text("    ")
             event.app.invalidate()
 
         @kb.add("backspace", filter=in_editor_edit)

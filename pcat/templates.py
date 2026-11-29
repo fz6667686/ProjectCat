@@ -27,6 +27,7 @@ def list_templates() -> list[tuple[str, str, str]]:
         ("script", "builtin", "Standalone Python script with main() and argument/input ready structure"),
         ("mod", "builtin", "Modular package structure (__init__.py, core.py, README.md)"),
         ("box", "builtin", "Isolated runner project template with main.py, requirements.txt, and pcatbox.json"),
+        ("serv", "builtin", "Mini-server project template with pcatserv.json, server.py, and README.md"),
     ]
     for tpl_name, tpl_path in sorted(cfg.custom_templates.items()):
         items.append((tpl_name, "custom", tpl_path))
@@ -80,7 +81,7 @@ def create_from_template(
                     dest_file.write_bytes(raw_bytes)
         return target_dir
 
-    builtin_names = {"py-cli", "script", "mod", "box"}
+    builtin_names = {"py-cli", "script", "mod", "box", "serv"}
     if tpl not in builtin_names:
         known = sorted(builtin_names | set(cfg.custom_templates.keys()))
         raise ValueError(f"Unknown template '{tpl}'. Available: {', '.join(known)}")
@@ -171,6 +172,38 @@ def create_from_template(
         )
         (target_dir / "README.md").write_text(
             f"# {clean_name}\n\nModule package `{pkg_name}` created with `pcat new mod`.\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        return target_dir
+
+    if tpl == "serv":
+        (target_dir / "pcatserv.json").write_text(
+            "{\n"
+            f'  "name": "{clean_name}",\n'
+            '  "entry": "server.py"\n'
+            "}\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        (target_dir / "server.py").write_text(
+            "from __future__ import annotations\n\n"
+            "import os\n"
+            "import time\n\n\n"
+            "def main() -> int:\n"
+            f'    srv_id = os.environ.get("PCAT_SERV_ID", "local")\n'
+            f'    print(f"{clean_name} worker online (serv_id={{srv_id}})", flush=True)\n'
+            "    while True:\n"
+            "        time.sleep(30)\n\n\n"
+            'if __name__ == "__main__":\n'
+            "    raise SystemExit(main())\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        (target_dir / "README.md").write_text(
+            f"# {clean_name}\n\n"
+            "Start server: `pcat serv start .`\n"
+            "Connect from another terminal: `pcat serv connect <id_or_name>`\n",
             encoding="utf-8",
             newline="\n",
         )

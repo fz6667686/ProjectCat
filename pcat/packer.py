@@ -90,6 +90,17 @@ def _normalize_rel_path(raw_path: str) -> str:
     return raw_path.strip().replace("\\", "/").lstrip("./")
 
 
+def _safe_child_path(root: Path, rel_path: str) -> Path:
+    norm = _normalize_rel_path(rel_path)
+    if not norm or norm.startswith("/"):
+        raise ValueError(f"Unsafe path in archive: {rel_path}")
+    root_resolved = root.resolve()
+    dest = (root_resolved / norm).resolve()
+    if not dest.is_relative_to(root_resolved) or dest == root_resolved:
+        raise ValueError(f"Unsafe path traversal in archive: {rel_path}")
+    return dest
+
+
 def pack_project(
     source_path: str | Path,
     output_base: str | Path | None = None,
@@ -127,13 +138,13 @@ def pack_project(
         elif src.is_file():
             norm_entry = src.name
         else:
-            for candidate in ("main.py", "app.py", "run.py", "cli.py"):
+            for candidate in ("main.py", "app.py", "run.py", "cli.py", "server.py"):
                 if candidate in packed_rel_paths:
                     norm_entry = candidate
                     break
             if norm_entry is None:
                 raise ValueError(
-                    "Executable project requires --entry <file.py> (no main.py/app.py/run.py/cli.py found)"
+                    "Executable project requires --entry <file.py> (no main.py/app.py/run.py/cli.py/server.py found)"
                 )
     else:
         norm_entry = _normalize_rel_path(entry_point) if entry_point else None
@@ -282,7 +293,7 @@ def unpack_project(
     chunk_header_len = len(MAGIC_CHUNK) + 8
 
     for c_meta in manifest["chunks"]:
-        chunk_file = base_dir / c_meta["file"]
+        chunk_file = _safe_child_path(base_dir, str(c_meta["file"]))
         if not chunk_file.is_file():
             raise FileNotFoundError(f"Missing module chunk: {chunk_file}")
 
@@ -309,18 +320,15 @@ def unpack_project(
     out_root.mkdir(parents=True, exist_ok=True)
 
     for f_meta in manifest["files"]:
-        rel_path = f_meta["path"]
-        offset = f_meta["offset"]
-        size = f_meta["size"]
+        rel_path = str(f_meta["path"])
+        offset = int(f_meta["offset"])
+        size = int(f_meta["size"])
         file_bytes = raw_payload[offset : offset + size]
 
-        if hashlib.sha256(file_bytes).hexdigest() != f_meta["sha256"]:
+        if len(file_bytes) != size or hashlib.sha256(file_bytes).hexdigest() != f_meta["sha256"]:
             raise ValueError(f"Integrity check failed for file: {rel_path}")
 
-        dest_file = (out_root / rel_path).resolve()
-        if not str(dest_file).startswith(str(out_root)):
-            raise ValueError(f"Unsafe path in archive: {rel_path}")
-
+        dest_file = _safe_child_path(out_root, rel_path)
         dest_file.parent.mkdir(parents=True, exist_ok=True)
         dest_file.write_bytes(file_bytes)
 
@@ -347,11 +355,11 @@ def run_project(
         raise ValueError("No entry point defined in .pcat archive")
 
     with tempfile.TemporaryDirectory(prefix="pcat_run_") as tmp_dir:
-        tmp_root = Path(tmp_dir)
+        tmp_root = Path(tmp_dir).resolve()
         unpack_project(index_file=index_file, target_dir=tmp_root, key=eff_key)
 
-        script_path = (tmp_root / target_entry).resolve()
-        if not str(script_path).startswith(str(tmp_root)) or not script_path.is_file():
+        script_path = _safe_child_path(tmp_root, target_entry)
+        if not script_path.is_file():
             raise FileNotFoundError(f"Entry point file not found in archive: {target_entry}")
 
         python_exe = sys.executable or "python"

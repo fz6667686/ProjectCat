@@ -1,9 +1,7 @@
-# pcat/modules.py
 from __future__ import annotations
 
 import hashlib
 import json
-import os
 import struct
 import tempfile
 import time
@@ -17,6 +15,8 @@ from pcat.packer import (
     MAGIC_CHUNK,
     MAGIC_INDEX,
     PackResult,
+    _normalize_rel_path,
+    _safe_child_path,
     _xor_transform,
     pack_project,
     read_manifest,
@@ -140,7 +140,6 @@ def pack_with_profile(
         executable=eff_exec,
     )
 
-    # Embed profile metadata into index manifest while preserving chunks
     cfg = load_config()
     actual_key = cfg.default_key if eff_key is None else eff_key
     idx_path, salt, manifest = read_manifest(res.index_path, key=actual_key)
@@ -161,7 +160,7 @@ def inspect_archive(index_file: str | Path, key: str | None = None) -> ModuleIns
     eff_key = cfg.default_key if key is None else key
 
     idx_path, salt, manifest = read_manifest(index_file, key=eff_key)
-    base_dir = idx_path.parent
+    base_dir = idx_path.parent.resolve()
     issues: list[str] = []
 
     chunk_header_len = len(MAGIC_CHUNK) + 8
@@ -173,7 +172,23 @@ def inspect_archive(index_file: str | Path, key: str | None = None) -> ModuleIns
         c_name = str(c_meta.get("file", ""))
         c_idx = int(c_meta.get("index", 0))
         expected_hash = str(c_meta.get("sha256", ""))
-        chunk_file = base_dir / c_name
+        try:
+            chunk_file = _safe_child_path(base_dir, c_name)
+        except ValueError as exc:
+            issues.append(str(exc))
+            chunks_info.append(
+                {
+                    "index": c_idx,
+                    "file": c_name,
+                    "manifest_size": int(c_meta.get("size", 0)),
+                    "disk_size": 0,
+                    "sha256": expected_hash,
+                    "actual_sha256": "",
+                    "status": "UNSAFE_PATH",
+                }
+            )
+            continue
+
         status = "OK"
         actual_size = 0
         actual_hash = ""
@@ -220,10 +235,17 @@ def inspect_archive(index_file: str | Path, key: str | None = None) -> ModuleIns
                 off = int(f_meta.get("offset", 0))
                 sz = int(f_meta.get("size", 0))
                 exp_h = str(f_meta.get("sha256", ""))
+                try:
+                    _safe_child_path(base_dir, rel)
+                    path_safe = True
+                except ValueError as exc:
+                    issues.append(str(exc))
+                    path_safe = False
+
                 f_bytes = raw_payload[off : off + sz]
                 f_hash = hashlib.sha256(f_bytes).hexdigest()
-                f_ok = len(f_bytes) == sz and f_hash == exp_h
-                if not f_ok:
+                f_ok = path_safe and len(f_bytes) == sz and f_hash == exp_h
+                if not f_ok and path_safe:
                     issues.append(f"Payload checksum mismatch for entry: {rel}")
                 files_info.append(
                     {
@@ -285,22 +307,21 @@ def merge_archives(
     merged_names: list[str] = []
 
     with tempfile.TemporaryDirectory(prefix="pcat_merge_") as tmp_root_str:
-        tmp_root = Path(tmp_root_str)
+        tmp_root = Path(tmp_root_str).resolve()
         for idx, arch in enumerate(archive_paths):
             idx_path, _, manifest = read_manifest(arch, key=eff_key)
-            stage_dir = tmp_root / f"part_{idx}_{idx_path.stem}"
+            stage_dir = (tmp_root / f"part_{idx}_{idx_path.stem}").resolve()
             unpack_project(index_file=idx_path, target_dir=stage_dir, key=eff_key)
             part_label = str(manifest.get("project") or idx_path.stem)
             merged_names.append(part_label)
 
-            if manifest.get("executable", True):
+            part_exec = bool(manifest.get("executable", True))
+            if part_exec:
                 any_executable = True
-                if first_entry is None and manifest.get("entry_point"):
-                    first_entry = str(manifest["entry_point"])
 
             for f_meta in manifest.get("files", []):
-                rel = str(f_meta["path"])
-                src_file = stage_dir / rel
+                rel = _normalize_rel_path(str(f_meta["path"]))
+                src_file = _safe_child_path(stage_dir, rel)
                 data = src_file.read_bytes()
 
                 target_rel = rel
@@ -308,15 +329,17 @@ def merge_archives(
                     if conflict_mode == "error":
                         raise ValueError(f"Conflicting file '{target_rel}' while merging '{idx_path.name}'")
                     if conflict_mode == "prefix":
-                        target_rel = f"{part_label}/{rel}"
-                    # overwrite keeps latest bytes under target_rel
+                        target_rel = _normalize_rel_path(f"{part_label}/{rel}")
 
                 merged_files[target_rel] = data
+                if part_exec and first_entry is None and manifest.get("entry_point"):
+                    if rel == _normalize_rel_path(str(manifest["entry_point"])):
+                        first_entry = target_rel
 
-        bundle_dir = tmp_root / "merged_bundle"
+        bundle_dir = (tmp_root / "merged_bundle").resolve()
         bundle_dir.mkdir(parents=True, exist_ok=True)
         for rel, data in merged_files.items():
-            out_f = bundle_dir / rel
+            out_f = _safe_child_path(bundle_dir, rel)
             out_f.parent.mkdir(parents=True, exist_ok=True)
             out_f.write_bytes(data)
 
@@ -327,31 +350,34 @@ def merge_archives(
                     entry_to_use = py_candidate
                     break
 
+        effective_exec = bool(any_executable and entry_to_use is not None)
+
         out_p = Path(output_base).resolve()
         out_dir = out_p.parent if out_p.suffix.lower() == ".pcat" else out_p
         bundle_name = out_p.stem if out_p.suffix.lower() == ".pcat" else ("_".join(merged_names) or "merged")
         out_dir.mkdir(parents=True, exist_ok=True)
 
-        # Pack into temporary folder then move with bundle_name
-        pack_tmp = tmp_root / "pack_out"
+        pack_tmp = (tmp_root / "pack_out").resolve()
         res = pack_project(
             source_path=bundle_dir,
             output_base=pack_tmp,
             key=eff_key,
             chunk_size_kb=chunk_size_kb,
-            entry_point=entry_to_use,
-            executable=any_executable,
+            entry_point=entry_to_use if effective_exec else None,
+            executable=effective_exec,
         )
 
         final_index = out_dir / f"{bundle_name}.pcat"
         final_chunks: list[Path] = []
         _, salt, man = read_manifest(res.index_path, key=eff_key)
         man["project"] = bundle_name
+        man["executable"] = effective_exec
+        man["entry_point"] = entry_to_use if effective_exec else None
         man["merged_from"] = merged_names
         man["created_at"] = int(time.time())
 
         for c_meta in man["chunks"]:
-            old_chunk = res.index_path.parent / c_meta["file"]
+            old_chunk = _safe_child_path(res.index_path.parent, str(c_meta["file"]))
             new_c_name = f"{bundle_name}_{int(c_meta['index']):03d}.pcat"
             new_chunk = out_dir / new_c_name
             new_chunk.write_bytes(old_chunk.read_bytes())
@@ -369,8 +395,8 @@ def merge_archives(
             file_count=res.file_count,
             raw_bytes=res.raw_bytes,
             packed_bytes=final_index.stat().st_size + sum(p.stat().st_size for p in final_chunks),
-            executable=res.executable,
-            entry_point=res.entry_point,
+            executable=effective_exec,
+            entry_point=entry_to_use if effective_exec else None,
         )
 
 
@@ -394,8 +420,8 @@ def split_archive(
 
     results: list[PackResult] = []
     with tempfile.TemporaryDirectory(prefix="pcat_split_") as tmp_str:
-        tmp_root = Path(tmp_str)
-        unpacked_dir = tmp_root / "unpacked"
+        tmp_root = Path(tmp_str).resolve()
+        unpacked_dir = (tmp_root / "unpacked").resolve()
         unpack_project(index_file=idx_path, target_dir=unpacked_dir, key=eff_key)
 
         file_items = list(manifest.get("files", []))
@@ -412,14 +438,14 @@ def split_archive(
                 groups[idx_f % parts].append(f_meta)
 
         for g_idx, group in enumerate(groups):
-            sub_dir = tmp_root / f"group_{g_idx:03d}"
+            sub_dir = (tmp_root / f"group_{g_idx:03d}").resolve()
             sub_dir.mkdir(parents=True, exist_ok=True)
             group_py_entry: str | None = None
 
             for f_meta in group:
-                rel = str(f_meta["path"])
-                src_f = unpacked_dir / rel
-                dst_f = sub_dir / rel
+                rel = _normalize_rel_path(str(f_meta["path"]))
+                src_f = _safe_child_path(unpacked_dir, rel)
+                dst_f = _safe_child_path(sub_dir, rel)
                 dst_f.parent.mkdir(parents=True, exist_ok=True)
                 dst_f.write_bytes(src_f.read_bytes())
                 if group_py_entry is None and rel.endswith(".py"):

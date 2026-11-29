@@ -1,13 +1,25 @@
-# pcat/cli.py
 from __future__ import annotations
 
 import argparse
 import json
+import os
+import platform
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
 from pcat import __app_name__ as app_name, __version__ as version
-from pcat.box import box_attach, box_logs, box_ps, box_rm, box_run_foreground, box_stop, box_up
+from pcat.box import (
+    _is_pid_running,
+    _kill_pid,
+    box_logs,
+    box_ps,
+    box_rm,
+    box_run_foreground,
+    box_stop,
+    box_up,
+)
 from pcat.config import (
     DEFAULT_CONFIG_PATH,
     add_custom_template,
@@ -23,8 +35,29 @@ from pcat.modules import (
     pack_with_profile,
     split_archive,
 )
-from pcat.packer import pack_project, read_manifest, run_project, unpack_project
+from pcat.packer import read_manifest, run_project, unpack_project
 from pcat.plugins import DEFAULT_PLUGINS_DIR, create_plugin_template, get_plugin_manager
+from pcat.serv import (
+    SERV_ROOT,
+    SERV_STATE_FILE,
+    _find_serv,
+    _load_serv_state,
+    _refresh_serv_statuses,
+    _save_serv_state,
+    serv_bg_kill,
+    serv_bg_list,
+    serv_bg_start,
+    serv_connect_cli,
+    serv_exec,
+    serv_follow,
+    serv_logs,
+    serv_ps,
+    serv_pull_file,
+    serv_push_file,
+    serv_snap,
+    serv_start,
+    serv_stop,
+)
 from pcat.templates import create_many_from_template, list_templates
 from pcat.terminal import run_project_cat_terminal
 
@@ -40,7 +73,7 @@ Usage:
                                             Create 1+ projects using specified template
   pcat new <template> <name1> [name2 ...] [-o dir] [--force]
                                             Same with space-separated template name
-  pcat new --list                           List built-in and custom templates
+  pcat new --list                           List built-in and custom templates (py-cli, script, mod, box, serv)
   pcat pack <path> [-o out] [--key k] [--chunk-kb 64] [--entry file.py] [--data-only] [--profile name]
                                             Pack project into .pcat modules (0 or -1 = 1 single file)
   pcat pack --list-profiles                 List available build profiles and descriptions
@@ -64,33 +97,35 @@ Usage:
                                             Run project inside isolated box in foreground
   pcat box ps                               List boxes and status
   pcat box logs <id_or_name> [--tail 50]   Show stdout/stderr logs of a box
-  pcat box attach <id_or_name>              Attach interactive console to a running box
   pcat box stop <id_or_name>                Stop a running box
   pcat box rm <id_or_name> [--force]        Remove a box and its workspace
+  pcat serv start [path_or_pcat] [--name n] [--host h] [--port p] [--key k] [--fg]
+                                            Start mini-server for multi-terminal control
+  pcat serv connect <id_or_name>            Connect interactive client terminal to mini-server
+  pcat serv exec <id_or_name> <command...>  Run a command on a running mini-server
+  pcat serv bg <id_or_name> <command...>    Run a background job with an ID on mini-server
+  pcat serv jobs <id_or_name>               List background jobs on mini-server
+  pcat serv kill <id_or_name> <job_id>      Kill a background job by ID
+  pcat serv snap <id_or_name> <create|list|restore> [name]
+                                            Manage workspace snapshots on mini-server
+  pcat serv push <id_or_name> <local> [remote]
+                                            Push local file to server workspace
+  pcat serv pull <id_or_name> <remote> [local]
+                                            Pull file from server workspace to local PC
+  pcat serv ps                              List mini-servers and status
+  pcat serv logs <id_or_name> [--tail 50]  Show mini-server logs
+  pcat serv follow <id_or_name> [--tail 20]
+                                            Follow mini-server logs live
+  pcat serv stop <id_or_name>               Stop a running mini-server
+  pcat serv rm <id1> [id2 ...] [--keep-files]
+                                            Stop and remove mini-server records and files
+  pcat serv procs [--kill-all]              Find or kill detached background server processes
   pcat config show                          Show saved config
   pcat config set <key> <value>             Update config (default_key, chunk_kb, layout_mode, default_template)
   pcat config template add <name> <dir>     Register custom template folder
   pcat config template remove <name>        Remove custom template
   pcat config template list               List custom templates
   pcat config reset                         Reset config to defaults
-
-Keybindings in Project Cat Terminal:
-  Ctrl + N          Open a new terminal / tab
-  Ctrl + D          Close current terminal (if only one remains — exit choice modal)
-  Ctrl + T          Toggle layout mode: Grid <-> Top Tabs
-  Ctrl + ←/→/↑/↓    Switch focus between panes or tabs
-  Ctrl + V          Paste text from clipboard into active input
-  F11               Toggle console window maximize / restore
-  ↑ / ↓             Cycle previous / next commands in history
-  Ctrl+U / Ctrl+J   Scroll output up / down
-  Alt+U / Alt+J     Turbo scroll output up / down
-  Ctrl + K          Jump straight to the bottom of output
-  Ctrl + Q          Quit pcat
-
-Editor (edit <file> / vim <file>):
-  Ctrl + I          Toggle editor mode: EDIT <-> CMD (in terminal input bar)
-  Editor CMD mode:  s (save), sq (save & quit), q (quit without saving),
-                    py / python / runbypython / rbp (run with Python, live output + input)
 """
 
 BUILTIN_COMMANDS = (
@@ -105,8 +140,75 @@ BUILTIN_COMMANDS = (
     "unpack",
     "info",
     "box",
+    "serv",
     "config",
 )
+
+
+def _find_background_serv_pids() -> list[tuple[int, str]]:
+    found: list[tuple[int, str]] = []
+    if platform.system().lower().startswith("win"):
+        try:
+            proc = subprocess.run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-Command",
+                    "Get-CimInstance Win32_Process -Filter \"Name = 'python.exe'\" "
+                    "| Where-Object { $_.CommandLine -like '*pcat.serv*' } "
+                    "| Select-Object ProcessId, CommandLine | ConvertTo-Json -Compress",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            raw = (proc.stdout or "").strip()
+            if raw:
+                parsed = json.loads(raw)
+                items = parsed if isinstance(parsed, list) else [parsed]
+                for item in items:
+                    if isinstance(item, dict) and isinstance(item.get("ProcessId"), int):
+                        found.append((int(item["ProcessId"]), str(item.get("CommandLine", ""))))
+        except Exception:
+            pass
+    else:
+        try:
+            proc = subprocess.run(["ps", "-eo", "pid,args"], capture_output=True, text=True, timeout=10)
+            for line in (proc.stdout or "").splitlines():
+                if "pcat.serv" in line and "--daemon-meta" in line:
+                    parts = line.strip().split(None, 1)
+                    if len(parts) == 2 and parts[0].isdigit():
+                        found.append((int(parts[0]), parts[1]))
+        except Exception:
+            pass
+    return found
+
+
+def _cleanup_servers(targets: list[str], purge_files: bool = True) -> list[str]:
+    records = _refresh_serv_statuses(_load_serv_state())
+    matched_ids: set[str] = set()
+
+    for ident in targets:
+        try:
+            rec = _find_serv(records, ident)
+            if rec.status == "running":
+                serv_stop(rec.serv_id)
+                records = _refresh_serv_statuses(_load_serv_state())
+            matched_ids.add(rec.serv_id)
+        except KeyError:
+            pass
+
+    remaining = [r for r in records if r.serv_id not in matched_ids]
+    _save_serv_state(remaining)
+
+    if purge_files:
+        root_res = SERV_ROOT.resolve()
+        for sid in matched_ids:
+            s_dir = (SERV_ROOT / sid).resolve()
+            if s_dir.exists() and s_dir.is_relative_to(root_res):
+                shutil.rmtree(s_dir, ignore_errors=True)
+
+    return sorted(matched_ids)
 
 
 def _parse_new_invocation(raw_args: list[str]) -> tuple[str | None, list[str], str | None, bool, bool]:
@@ -151,7 +253,7 @@ def _parse_new_invocation(raw_args: list[str]) -> tuple[str | None, list[str], s
     if not names:
         raise ValueError("Specify at least one project name: pcat new <name1> [name2...]")
     cfg = load_config()
-    known_templates = {"py-cli", "script", "mod", "box"} | set(cfg.custom_templates.keys())
+    known_templates = {"py-cli", "script", "mod", "box", "serv"} | set(cfg.custom_templates.keys())
     if len(names) >= 2 and names[0].lower() in known_templates:
         return names[0].lower(), names[1:], output_dir, force, False
     return None, names, output_dir, force, False
@@ -276,14 +378,80 @@ def _build_parser() -> argparse.ArgumentParser:
     p_box_logs = box_sub.add_parser("logs")
     p_box_logs.add_argument("target", help="Box ID or name")
     p_box_logs.add_argument("--tail", type=int, default=50, help="Number of last log lines")
-    p_box_attach = box_sub.add_parser("attach")
-    p_box_attach.add_argument("target", help="Box ID or name")
     p_box_stop = box_sub.add_parser("stop")
     p_box_stop.add_argument("target", help="Box ID or name")
     p_box_rm = box_sub.add_parser("rm")
     p_box_rm.add_argument("target", help="Box ID or name")
     p_box_rm.add_argument("--force", action="store_true", help="Force stop and remove running box")
 
+    p_serv = sub.add_parser("serv")
+    serv_sub = p_serv.add_subparsers(dest="serv_action")
+    p_serv_start = serv_sub.add_parser("start")
+    p_serv_start.add_argument("source", nargs="?", default=None, help="Optional project directory or .pcat archive")
+    p_serv_start.add_argument("--name", default=None, help="Mini-server name")
+    p_serv_start.add_argument("--host", default="127.0.0.1", help="Bind host (default 127.0.0.1)")
+    p_serv_start.add_argument("--port", type=int, default=0, help="Bind port (0 = auto)")
+    p_serv_start.add_argument("--key", default=None, help="Obfuscation key for .pcat")
+    p_serv_start.add_argument("--fg", action="store_true", help="Run server in foreground")
+
+    p_serv_conn = serv_sub.add_parser("connect")
+    p_serv_conn.add_argument("target", help="Server ID or name")
+
+    p_serv_exec = serv_sub.add_parser("exec")
+    p_serv_exec.add_argument("target", help="Server ID or name")
+    p_serv_exec.add_argument("cmd", nargs=argparse.REMAINDER, help="Command to execute on server")
+
+    p_serv_bg = serv_sub.add_parser("bg")
+    p_serv_bg.add_argument("target", help="Server ID or name")
+    p_serv_bg.add_argument("cmd", nargs=argparse.REMAINDER, help="Command to run in background")
+
+    p_serv_jobs = serv_sub.add_parser("jobs")
+    p_serv_jobs.add_argument("target", help="Server ID or name")
+
+    p_serv_kill = serv_sub.add_parser("kill")
+    p_serv_kill.add_argument("target", help="Server ID or name")
+    p_serv_kill.add_argument("job_id", help="Job ID (e.g. job_1)")
+
+    p_serv_snap = serv_sub.add_parser("snap")
+    p_serv_snap.add_argument("target", help="Server ID or name")
+    p_serv_snap.add_argument("snap_action", choices=["create", "list", "restore"])
+    p_serv_snap.add_argument("snap_name", nargs="?", default="")
+
+    p_serv_push = serv_sub.add_parser("push")
+    p_serv_push.add_argument("target", help="Server ID or name")
+    p_serv_push.add_argument("local_file", help="Path to local file")
+    p_serv_push.add_argument("dest_rel", nargs="?", default=None)
+
+    p_serv_pull = serv_sub.add_parser("pull")
+    p_serv_pull.add_argument("target", help="Server ID or name")
+    p_serv_pull.add_argument("src_rel", help="File path relative to server workspace")
+    p_serv_pull.add_argument("local_dest", nargs="?", default=None)
+
+    serv_sub.add_parser("ps")
+
+    p_serv_logs = serv_sub.add_parser("logs")
+    p_serv_logs.add_argument("target", help="Server ID or name")
+    p_serv_logs.add_argument("--tail", type=int, default=50, help="Number of last log lines")
+
+    p_serv_follow = serv_sub.add_parser("follow")
+    p_serv_follow.add_argument("target", help="Server ID or name")
+    p_serv_follow.add_argument("--tail", type=int, default=20, help="Initial tail lines count")
+
+    p_serv_stop = serv_sub.add_parser("stop")
+    p_serv_stop.add_argument("target", help="Server ID or name")
+
+    p_serv_rm = serv_sub.add_parser("rm")
+    p_serv_rm.add_argument("targets", nargs="+")
+    p_serv_rm.add_argument("--keep-files", action="store_true")
+
+    p_serv_procs = serv_sub.add_parser("procs")
+    p_serv_procs.add_argument("--kill-all", action="store_true")
+
+    p_serv_del = serv_sub.add_parser("del", help="Delete a mini-server after confirmation")
+    p_serv_del.add_argument("target", help="Server ID or name")
+    p_serv_del.add_argument("-y", "--yes", action="store_true", help="Skip confirmation prompt")
+    p_serv_del.add_argument("--keep-files", action="store_true", help="Keep server directory on disk")
+    
     p_cfg = sub.add_parser("config")
     cfg_sub = p_cfg.add_subparsers(dest="cfg_action")
     cfg_sub.add_parser("show")
@@ -300,7 +468,6 @@ def _build_parser() -> argparse.ArgumentParser:
     p_tpl_rm.add_argument("name")
     cfg_sub.add_parser("reset")
 
-    # Register dynamic commands provided by loaded plugins
     mgr = get_plugin_manager()
     for cmd_name, reg_cmd in sorted(mgr.commands.items()):
         if cmd_name in BUILTIN_COMMANDS:
@@ -520,8 +687,6 @@ def main(argv: list[str] | None = None) -> int:
                         print("--- stderr ---")
                         print(err_t)
                     return 0
-                if ns.box_action == "attach":
-                    return box_attach(ns.target)
                 if ns.box_action == "stop":
                     rec = box_stop(ns.target)
                     print(f"[BOX STOPPED] {rec.box_id} ({rec.name})")
@@ -530,7 +695,113 @@ def main(argv: list[str] | None = None) -> int:
                     rec = box_rm(ns.target, force=ns.force)
                     print(f"[BOX REMOVED] {rec.box_id} ({rec.name})")
                     return 0
-                print("[ERR] Usage: pcat box {up|run|ps|logs|attach|stop|rm}")
+                print("[ERR] Usage: pcat box {up|run|ps|logs|stop|rm}")
+                return 1
+            if ns.command == "serv":
+                if ns.serv_action == "start":
+                    rec = serv_start(
+                        source_path=ns.source,
+                        name=ns.name,
+                        host=ns.host,
+                        port=ns.port,
+                        key=ns.key,
+                        foreground=ns.fg,
+                    )
+                    print(f"[SERV STARTED] {rec.serv_id} ({rec.name}) @ {rec.host}:{rec.port} PID={rec.pid}")
+                    return 0
+                    if ns.serv_action == "del":
+                    ok = serv_delete(
+                        ns.target,
+                        assume_yes=ns.yes,
+                        purge_files=not ns.keep_files,
+                    )
+                    return 0 if ok else 1
+                if ns.serv_action == "connect":
+                    return serv_connect_cli(ns.target)
+                if ns.serv_action == "exec":
+                    cmd_str = " ".join(ns.cmd).strip()
+                    if not cmd_str:
+                        print("[ERR] Usage: pcat serv exec <id_or_name> <command...>")
+                        return 1
+                    res = serv_exec(ns.target, cmd_str)
+                    if res.get("output"):
+                        print(res["output"])
+                    return int(res.get("exit_code", 0))
+                if ns.serv_action == "bg":
+                    cmd_str = " ".join(ns.cmd).strip()
+                    if not cmd_str:
+                        print("[ERR] Usage: pcat serv bg <id_or_name> <command...>")
+                        return 1
+                    res = serv_bg_start(ns.target, cmd_str)
+                    print(json.dumps(res, ensure_ascii=False, indent=2))
+                    return 0 if res.get("ok") else 1
+                if ns.serv_action == "jobs":
+                    jobs = serv_bg_list(ns.target)
+                    if not jobs:
+                        print("No background jobs.")
+                        return 0
+                    for j in jobs:
+                        print(f"{j['job_id']:<8} {j['status']:<8} pid={str(j['pid']):<7} {j['elapsed_sec']}s  {j['cmd']}")
+                    return 0
+                if ns.serv_action == "kill":
+                    res = serv_bg_kill(ns.target, ns.job_id)
+                    print(res.get("message", res))
+                    return 0 if res.get("ok") else 1
+                if ns.serv_action == "snap":
+                    res = serv_snap(ns.target, ns.snap_action, ns.snap_name)
+                    print(json.dumps(res, ensure_ascii=False, indent=2))
+                    return 0 if res.get("ok", True) else 1
+                if ns.serv_action == "push":
+                    res = serv_push_file(ns.target, ns.local_file, ns.dest_rel)
+                    print(f"[PUSHED] {res.get('path')} ({res.get('bytes', 0)} B)")
+                    return 0
+                if ns.serv_action == "pull":
+                    res = serv_pull_file(ns.target, ns.src_rel, ns.local_dest)
+                    print(f"[PULLED] {res.get('path')} ({res.get('bytes', 0)} B)")
+                    return 0
+                if ns.serv_action == "ps":
+                    rows = serv_ps()
+                    if not rows:
+                        print("No mini-servers found.")
+                        return 0
+                    for r in rows:
+                        pid_str = str(r.pid) if r.pid else "-"
+                        print(f"{r.serv_id:<11} {r.name:<16} {r.status:<8} {r.host}:{r.port} PID={pid_str}")
+                    return 0
+                if ns.serv_action == "logs":
+                    rec, txt = serv_logs(ns.target, tail=ns.tail)
+                    print(f"=== Server {rec.serv_id} ({rec.name}) [{rec.status}] ===")
+                    if txt:
+                        print(txt)
+                    return 0
+                if ns.serv_action == "follow":
+                    return serv_follow(ns.target, tail=ns.tail)
+                if ns.serv_action == "stop":
+                    rec = serv_stop(ns.target)
+                    print(f"[SERV STOPPED] {rec.serv_id} ({rec.name})")
+                    return 0
+                if ns.serv_action == "rm":
+                    removed = _cleanup_servers(ns.targets, purge_files=not ns.keep_files)
+                    for sid in removed:
+                        print(f"[REMOVED] {sid}")
+                    if not removed:
+                        print("No matching servers found.")
+                    return 0
+                if ns.serv_action == "procs":
+                    procs = _find_background_serv_pids()
+                    if not procs:
+                        print("No detached pcat.serv background processes found.")
+                        return 0
+                    for pid, cmdline in procs:
+                        if ns.kill_all:
+                            _kill_pid(pid)
+                            print(f"[KILLED] PID={pid}")
+                        else:
+                            print(f"PID={pid:<7} {cmdline}")
+                    if ns.kill_all:
+                        _refresh_serv_statuses(_load_serv_state())
+                    return 0
+                print("[ERR] Usage: pcat serv {start|connect|exec|bg|jobs|kill|snap|push|pull|ps|logs|follow|stop|rm|procs}")
                 return 1
             if ns.command == "config":
                 if ns.cfg_action == "show" or ns.cfg_action is None:
