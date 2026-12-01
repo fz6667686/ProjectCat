@@ -18,7 +18,11 @@ from pcat.packer import (
     _normalize_rel_path,
     _safe_child_path,
     _xor_transform,
+    _collect_files,
+    PackPreview,
+    iter_file_payloads,
     pack_project,
+    preview_pack,
     read_manifest,
     unpack_project,
 )
@@ -46,6 +50,9 @@ DEFAULT_BUILD_PROFILES: dict[str, dict[str, Any]] = {
 class ModuleInspection:
     index_path: Path
     project: str
+    project_version: str | None
+    note: str | None
+    created_at: int | float | str | None
     executable: bool
     entry_point: str | None
     profile: str | None
@@ -58,10 +65,17 @@ class ModuleInspection:
     ok: bool
     issues: list[str]
 
+    @property
+    def archive_bytes(self) -> int:
+        return self.index_bytes + self.chunks_total_bytes
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "index_path": str(self.index_path),
             "project": self.project,
+            "project_version": self.project_version,
+            "note": self.note,
+            "created_at": self.created_at,
             "executable": self.executable,
             "entry_point": self.entry_point,
             "profile": self.profile,
@@ -69,11 +83,42 @@ class ModuleInspection:
             "compressed_bytes": self.compressed_bytes,
             "index_bytes": self.index_bytes,
             "chunks_total_bytes": self.chunks_total_bytes,
+            "archive_bytes": self.archive_bytes,
             "chunks": self.chunks,
             "files": self.files,
             "ok": self.ok,
             "issues": self.issues,
         }
+
+
+@dataclass
+class ArchiveDiff:
+    left_archive: Path
+    right_archive: Path
+    only_left: list[dict[str, Any]]
+    only_right: list[dict[str, Any]]
+    changed: list[dict[str, Any]]
+    unchanged_count: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "left_archive": str(self.left_archive),
+            "right_archive": str(self.right_archive),
+            "only_left": self.only_left,
+            "only_right": self.only_right,
+            "changed": self.changed,
+            "unchanged_count": self.unchanged_count,
+        }
+
+
+@dataclass
+class ArchiveDirectoryDiff:
+    archive: Path
+    directory: Path
+    only_archive: list[dict[str, Any]]
+    only_directory: list[dict[str, Any]]
+    changed: list[dict[str, Any]]
+    unchanged_count: int
 
 
 def get_build_profiles(config_path: Path = DEFAULT_CONFIG_PATH) -> dict[str, dict[str, Any]]:
@@ -96,20 +141,19 @@ def get_build_profiles(config_path: Path = DEFAULT_CONFIG_PATH) -> dict[str, dic
     return profiles
 
 
-def pack_with_profile(
-    source_path: str | Path,
-    profile_name: str | None = None,
-    output_base: str | Path | None = None,
-    key: str | None = None,
-    chunk_size_kb: int | None = None,
-    entry_point: str | None = None,
-    executable: bool | None = None,
-) -> tuple[PackResult, str | None]:
+def _resolve_profile_options(
+    profile_name: str | None,
+    output_base: str | Path | None,
+    key: str | None,
+    chunk_size_kb: int | None,
+    entry_point: str | None,
+    executable: bool | None,
+) -> tuple[str | None, int | None, str | None, bool | None, str | Path | None, str | None]:
     profiles = get_build_profiles()
     eff_key = key
     eff_chunk = chunk_size_kb
     eff_entry = entry_point
-    eff_exec = True if executable is None else executable
+    eff_exec = executable
     eff_out = output_base
     applied_profile: str | None = None
 
@@ -131,6 +175,33 @@ def pack_with_profile(
         if eff_out is None and isinstance(spec.get("output"), str):
             eff_out = spec["output"]
 
+    return eff_key, eff_chunk, eff_entry, eff_exec, eff_out, applied_profile
+
+
+def pack_with_profile(
+    source_path: str | Path,
+    profile_name: str | None = None,
+    output_base: str | Path | None = None,
+    key: str | None = None,
+    chunk_size_kb: int | None = None,
+    entry_point: str | None = None,
+    executable: bool | None = None,
+    exclude_patterns: list[str] | None = None,
+    workers: int | None = None,
+    project_version: str | None = None,
+    note: str | None = None,
+    incremental: bool = False,
+) -> tuple[PackResult, str | None]:
+    profiles = get_build_profiles()
+    eff_key, eff_chunk, eff_entry, eff_exec, eff_out, applied_profile = _resolve_profile_options(
+        profile_name,
+        output_base,
+        key,
+        chunk_size_kb,
+        entry_point,
+        executable,
+    )
+
     res = pack_project(
         source_path=source_path,
         output_base=eff_out,
@@ -138,6 +209,11 @@ def pack_with_profile(
         chunk_size_kb=eff_chunk,
         entry_point=eff_entry,
         executable=eff_exec,
+        exclude_patterns=exclude_patterns,
+        workers=workers,
+        project_version=project_version,
+        note=note,
+        incremental=incremental,
     )
 
     cfg = load_config()
@@ -155,9 +231,45 @@ def pack_with_profile(
     return res, applied_profile
 
 
+def preview_with_profile(
+    source_path: str | Path,
+    profile_name: str | None = None,
+    output_base: str | Path | None = None,
+    key: str | None = None,
+    chunk_size_kb: int | None = None,
+    entry_point: str | None = None,
+    executable: bool | None = None,
+    exclude_patterns: list[str] | None = None,
+    workers: int | None = None,
+    project_version: str | None = None,
+    note: str | None = None,
+    incremental: bool = False,
+) -> tuple[PackPreview, str | None, str | Path | None]:
+    _, eff_chunk, eff_entry, eff_exec, eff_out, applied_profile = _resolve_profile_options(
+        profile_name,
+        output_base,
+        key,
+        chunk_size_kb,
+        entry_point,
+        executable,
+    )
+    preview = preview_pack(
+        source_path=source_path,
+        output_base=eff_out,
+        chunk_size_kb=eff_chunk,
+        entry_point=eff_entry,
+        executable=eff_exec,
+        exclude_patterns=exclude_patterns,
+        workers=workers,
+        project_version=project_version,
+        note=note,
+        incremental=incremental,
+    )
+    return preview, applied_profile, eff_out
+
+
 def inspect_archive(index_file: str | Path, key: str | None = None) -> ModuleInspection:
-    cfg = load_config()
-    eff_key = cfg.default_key if key is None else key
+    eff_key = load_config().default_key if key is None else key
 
     idx_path, salt, manifest = read_manifest(index_file, key=eff_key)
     base_dir = idx_path.parent.resolve()
@@ -229,10 +341,9 @@ def inspect_archive(index_file: str | Path, key: str | None = None) -> ModuleIns
     files_info: list[dict[str, Any]] = []
     if not issues:
         try:
-            raw_payload = zlib.decompress(bytes(rebuilt_compressed))
-            for f_meta in manifest.get("files", []):
+            payload_items = iter_file_payloads(bytes(rebuilt_compressed), manifest)
+            for f_meta, f_bytes in payload_items:
                 rel = str(f_meta.get("path", ""))
-                off = int(f_meta.get("offset", 0))
                 sz = int(f_meta.get("size", 0))
                 exp_h = str(f_meta.get("sha256", ""))
                 try:
@@ -242,16 +353,35 @@ def inspect_archive(index_file: str | Path, key: str | None = None) -> ModuleIns
                     issues.append(str(exc))
                     path_safe = False
 
-                f_bytes = raw_payload[off : off + sz]
                 f_hash = hashlib.sha256(f_bytes).hexdigest()
                 f_ok = path_safe and len(f_bytes) == sz and f_hash == exp_h
                 if not f_ok and path_safe:
                     issues.append(f"Payload checksum mismatch for entry: {rel}")
+                stored_compressed_size = f_meta.get("compressed_size")
+                has_stored_size = (
+                    manifest.get("payload_format") == "per-file-zlib-v1"
+                    and isinstance(stored_compressed_size, int)
+                    and stored_compressed_size >= 0
+                )
+                compressed_size = (
+                    stored_compressed_size
+                    if has_stored_size
+                    else len(zlib.compress(f_bytes, level=9))
+                )
                 files_info.append(
                     {
                         "path": rel,
                         "size": sz,
+                        "actual_size": len(f_bytes),
+                        "compressed_size": compressed_size,
+                        "compression_percent": (
+                            round(compressed_size * 100 / len(f_bytes), 1)
+                            if f_bytes
+                            else None
+                        ),
+                        "compressed_size_is_estimate": not has_stored_size,
                         "sha256": exp_h,
+                        "actual_sha256": f_hash,
                         "status": "OK" if f_ok else "CORRUPT",
                     }
                 )
@@ -259,18 +389,37 @@ def inspect_archive(index_file: str | Path, key: str | None = None) -> ModuleIns
             issues.append(f"Decompression error: {exc}")
     else:
         for f_meta in manifest.get("files", []):
+            stored_compressed_size = f_meta.get("compressed_size")
+            if not (
+                manifest.get("payload_format") == "per-file-zlib-v1"
+                and isinstance(stored_compressed_size, int)
+                and stored_compressed_size >= 0
+            ):
+                stored_compressed_size = None
             files_info.append(
                 {
                     "path": str(f_meta.get("path", "")),
                     "size": int(f_meta.get("size", 0)),
+                    "actual_size": None,
+                    "compressed_size": stored_compressed_size,
+                    "compression_percent": None,
+                    "compressed_size_is_estimate": False,
                     "sha256": str(f_meta.get("sha256", "")),
+                    "actual_sha256": None,
                     "status": "UNVERIFIED",
                 }
             )
 
+    created_at = manifest.get("created_at")
+    if not isinstance(created_at, (int, float, str)):
+        created_at = None
+
     return ModuleInspection(
         index_path=idx_path,
         project=str(manifest.get("project", idx_path.stem)),
+        project_version=manifest.get("project_version"),
+        note=manifest.get("note"),
+        created_at=created_at,
         executable=bool(manifest.get("executable", True)),
         entry_point=manifest.get("entry_point"),
         profile=manifest.get("profile"),
@@ -282,6 +431,115 @@ def inspect_archive(index_file: str | Path, key: str | None = None) -> ModuleIns
         files=files_info,
         ok=len(issues) == 0,
         issues=issues,
+    )
+
+
+def diff_archives(
+    left_archive: str | Path,
+    right_archive: str | Path,
+    key: str | None = None,
+) -> ArchiveDiff:
+    left = inspect_archive(left_archive, key=key)
+    if not left.ok:
+        raise ValueError(
+            f"Cannot compare invalid archive '{left.index_path}': {'; '.join(left.issues)}"
+        )
+    right = inspect_archive(right_archive, key=key)
+    if not right.ok:
+        raise ValueError(
+            f"Cannot compare invalid archive '{right.index_path}': {'; '.join(right.issues)}"
+        )
+
+    left_files = {str(item["path"]): item for item in left.files}
+    right_files = {str(item["path"]): item for item in right.files}
+    left_paths = set(left_files)
+    right_paths = set(right_files)
+    only_left = [left_files[path] for path in sorted(left_paths - right_paths)]
+    only_right = [right_files[path] for path in sorted(right_paths - left_paths)]
+    changed: list[dict[str, Any]] = []
+    unchanged_count = 0
+
+    for path in sorted(left_paths & right_paths):
+        left_item = left_files[path]
+        right_item = right_files[path]
+        if (
+            int(left_item["size"]) != int(right_item["size"])
+            or str(left_item["sha256"]) != str(right_item["sha256"])
+        ):
+            changed.append(
+                {
+                    "path": path,
+                    "left_size": int(left_item["size"]),
+                    "right_size": int(right_item["size"]),
+                    "left_sha256": str(left_item["sha256"]),
+                    "right_sha256": str(right_item["sha256"]),
+                }
+            )
+        else:
+            unchanged_count += 1
+
+    return ArchiveDiff(
+        left_archive=left.index_path,
+        right_archive=right.index_path,
+        only_left=only_left,
+        only_right=only_right,
+        changed=changed,
+        unchanged_count=unchanged_count,
+    )
+
+
+def compare_archive_to_directory(
+    archive_path: str | Path,
+    directory: str | Path,
+    key: str | None = None,
+) -> ArchiveDirectoryDiff:
+    inspection = inspect_archive(archive_path, key=key)
+    if not inspection.ok:
+        raise ValueError(
+            f"Cannot compare invalid archive '{inspection.index_path}': {'; '.join(inspection.issues)}"
+        )
+    root = Path(directory).resolve()
+    if not root.is_dir():
+        raise NotADirectoryError(f"Project directory not found: {root}")
+
+    archive_files = {str(item["path"]): item for item in inspection.files}
+    directory_files: dict[str, dict[str, Any]] = {}
+    for relative, full_path in _collect_files(root):
+        data = full_path.read_bytes()
+        directory_files[relative] = {
+            "path": relative,
+            "size": len(data),
+            "sha256": hashlib.sha256(data).hexdigest(),
+        }
+
+    archive_paths = set(archive_files)
+    directory_paths = set(directory_files)
+    only_archive = [archive_files[path] for path in sorted(archive_paths - directory_paths)]
+    only_directory = [directory_files[path] for path in sorted(directory_paths - archive_paths)]
+    changed: list[dict[str, Any]] = []
+    unchanged_count = 0
+    for path in sorted(archive_paths & directory_paths):
+        archived = archive_files[path]
+        current = directory_files[path]
+        if int(archived["size"]) != int(current["size"]) or archived["sha256"] != current["sha256"]:
+            changed.append(
+                {
+                    "path": path,
+                    "archive_size": int(archived["size"]),
+                    "directory_size": int(current["size"]),
+                    "archive_sha256": str(archived["sha256"]),
+                    "directory_sha256": str(current["sha256"]),
+                }
+            )
+        else:
+            unchanged_count += 1
+    return ArchiveDirectoryDiff(
+        archive=inspection.index_path,
+        directory=root,
+        only_archive=only_archive,
+        only_directory=only_directory,
+        changed=changed,
+        unchanged_count=unchanged_count,
     )
 
 
@@ -329,7 +587,13 @@ def merge_archives(
                     if conflict_mode == "error":
                         raise ValueError(f"Conflicting file '{target_rel}' while merging '{idx_path.name}'")
                     if conflict_mode == "prefix":
-                        target_rel = _normalize_rel_path(f"{part_label}/{rel}")
+                        prefix = part_label
+                        prefix_num = 1
+                        target_rel = _normalize_rel_path(f"{prefix}/{rel}")
+                        while target_rel in merged_files:
+                            prefix = f"{part_label}_{prefix_num}"
+                            target_rel = _normalize_rel_path(f"{prefix}/{rel}")
+                            prefix_num += 1
 
                 merged_files[target_rel] = data
                 if part_exec and first_entry is None and manifest.get("entry_point"):
@@ -407,6 +671,11 @@ def split_archive(
     per_file: bool = False,
     num_parts: int | None = None,
 ) -> list[PackResult]:
+    if per_file and num_parts is not None:
+        raise ValueError("--per-file cannot be used together with --parts")
+    if num_parts is not None and num_parts <= 0:
+        raise ValueError("--parts must be a positive integer")
+
     cfg = load_config()
     eff_key = cfg.default_key if key is None else key
 
@@ -431,7 +700,7 @@ def split_archive(
         if per_file:
             groups = [[f] for f in file_items]
         else:
-            parts = max(2, num_parts or len(manifest.get("chunks", [])) or 2)
+            parts = num_parts or max(2, len(manifest.get("chunks", [])) or 2)
             parts = min(parts, len(file_items))
             groups = [[] for _ in range(parts)]
             for idx_f, f_meta in enumerate(file_items):

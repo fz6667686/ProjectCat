@@ -7,9 +7,11 @@ import platform
 import shutil
 import subprocess
 import sys
+from datetime import datetime
 from pathlib import Path
 
 from pcat import __app_name__ as app_name, __version__ as version
+from pcat.audit import audit_project
 from pcat.box import (
     _is_pid_running,
     _kill_pid,
@@ -28,14 +30,32 @@ from pcat.config import (
     reset_config,
     set_config_value,
 )
+from pcat.doctor import run_doctor
+from pcat.local import (
+    add_to_vault,
+    clear_pack_cache,
+    compare_snapshot,
+    create_snapshot,
+    find_duplicate_files,
+    find_orphaned_chunks,
+    list_snapshots,
+    list_vault,
+    pack_cache_stats,
+    remove_from_vault,
+    restore_snapshot,
+)
 from pcat.modules import (
+    compare_archive_to_directory,
+    diff_archives,
     get_build_profiles,
     inspect_archive,
     merge_archives,
     pack_with_profile,
+    preview_with_profile,
     split_archive,
 )
-from pcat.packer import read_manifest, run_project, unpack_project
+from pcat.packer import MAGIC_CHUNK, read_manifest, run_project, unpack_project
+from pcat.project import get_tasks, run_task
 from pcat.plugins import DEFAULT_PLUGINS_DIR, create_plugin_template, get_plugin_manager
 from pcat.serv import (
     SERV_ROOT,
@@ -46,6 +66,8 @@ from pcat.serv import (
     _save_serv_state,
     serv_bg_kill,
     serv_bg_list,
+    serv_bg_delete,
+    serv_bg_restart,
     serv_bg_start,
     serv_connect_cli,
     serv_exec,
@@ -57,8 +79,19 @@ from pcat.serv import (
     serv_snap,
     serv_start,
     serv_stop,
+    serv_delete,
 )
-from pcat.templates import create_many_from_template, list_templates
+from pcat.signatures import (
+    DEFAULT_SIGNING_KEY_FILE,
+    generate_signing_key,
+    sign_archive,
+    verify_archive_signature,
+)
+from pcat.templates import (
+    BUILTIN_TEMPLATE_NAMES,
+    create_many_from_template,
+    list_templates,
+)
 from pcat.terminal import run_project_cat_terminal
 
 HELP_TEXT = f"""{app_name} v{version}
@@ -73,39 +106,65 @@ Usage:
                                             Create 1+ projects using specified template
   pcat new <template> <name1> [name2 ...] [-o dir] [--force]
                                             Same with space-separated template name
-  pcat new --list                           List built-in and custom templates (py-cli, script, mod, box, serv)
-  pcat pack <path> [-o out] [--key k] [--chunk-kb 64] [--entry file.py] [--data-only] [--profile name]
+  pcat new --list                           List built-in and custom project templates
+  pcat pack <path> [-o out] [--key k] [--chunk-kb n | --chunk-mb n] [--entry file]
+                                            [--exclude glob] [--dry-run]
+                                            [--data-only] [--profile name] [--workers n]
+                                            [--incremental] [--version v] [--note text]
                                             Pack project into .pcat modules (0 or -1 = 1 single file)
   pcat pack --list-profiles                 List available build profiles and descriptions
   pcat profiles                             List available build profiles and descriptions
-  pcat inspect <file.pcat> [--key k] [--json]
-                                            Inspect metadata, chunk sizes, and SHA-256 integrity
-  pcat merge <out.pcat> <part1.pcat> <part2.pcat> ... [--key k] [--chunk-kb n] [--on-conflict mode]
+  pcat diff <a.pcat> <b.pcat> [--key k] [--json]
+                                            Compare file paths, sizes, and SHA-256 checksums
+  pcat doctor [--archive file.pcat] [--key k]
+                                            Diagnose installation, config, runtimes, and optional archive
+  pcat audit <directory> [--max-file-mb n] [--exclude glob] [--entry file] [--json]
+                                            Report large files, links, credential patterns, and executables
+  pcat signing-keygen [-o keyfile]          Generate a private HMAC signing key
+  pcat sign <file.pcat> [--key-file file] [--signature file] [--archive-key k]
+                                            Sign an archive and its referenced modules
+  pcat verify-signature <file.pcat> [--key-file file] [--signature file] [--archive-key k]
+                                            Verify an archive HMAC signature
+  pcat inspect <file.pcat> [-k key] [-j]
+                                            Show archive structure and per-file compression/integrity
+  pcat verify <file.pcat> [--key k]          Verify archive chunks and file payloads
+  pcat merge <out.pcat> <part1.pcat> <part2.pcat> ... [--key k] [--chunk-kb n | --chunk-mb n]
                                             Merge multiple .pcat archives into one module bundle
   pcat split <file.pcat> [-o dir] [--key k] [--per-file | --parts n]
                                             Split a .pcat archive into smaller .pcat modules
   pcat plugins                              List loaded plugins and custom commands
   pcat plugin init <name> [-o dir]          Generate a starter plugin template
-  pcat run <file.pcat> [--key k] [--entry file.py] [-- args...]
-                                            Run executable .pcat project directly from terminal
+  pcat run <file.pcat> [--key k] [--entry file] [--profile name] [-- args...]
+                                            Run executable or interpreted .pcat entry point
   pcat unpack <file.pcat> [-o dir] [--key k]
                                             Verify & unpack .pcat modules into directory
-  pcat info <file.pcat> [--key k]           Inspect manifest and module list of a .pcat archive
-  pcat box up <path_or_pcat> [--key k] [--venv]
-                                            Start isolated box in background with pcatbox.json env
-  pcat box run <path_or_pcat> [--key k] [--venv] [--keep] [-- args...]
-                                            Run project inside isolated box in foreground
+  pcat info <file.pcat> [-k key]            Show a concise archive summary
+  pcat snapshot <create|list|diff|restore> ...
+                                            Save, compare, and restore local project snapshots
+  pcat vault <add|list|find|remove> ...     Manage a local library of .pcat archives
+  pcat clean [directory] [--yes] [--cache]  List or remove orphaned modules / pack cache
+  pcat compare <file.pcat> <directory>      Compare an archive with a project directory
+  pcat duplicates <directory>               Find identical files by SHA-256
+  pcat task <list|run> ...                  Run project tasks configured in pcat.json
+  Common option aliases: --chunk-kb/-ck, --chunk-mb/-cm, --key/-k, --entry/-e,
+                         --profile/-pr, --workers/-w, --exclude/-ex, --dry-run/-dr
+  pcat box up <path_or_pcat> [--key k] [--venv] [-y]
+                                            Start project in a box workspace (not an OS sandbox)
+  pcat box run <path_or_pcat> [--key k] [--venv] [--keep] [-y] [-- args...]
+                                            Run project in a temporary box workspace
   pcat box ps                               List boxes and status
   pcat box logs <id_or_name> [--tail 50]   Show stdout/stderr logs of a box
   pcat box stop <id_or_name>                Stop a running box
   pcat box rm <id_or_name> [--force]        Remove a box and its workspace
-  pcat serv start [path_or_pcat] [--name n] [--host h] [--port p] [--key k] [--fg]
+  pcat serv start [path_or_pcat] [--name n] [--host h] [--port p] [--key k] [--fg] [-y] [--unblock]
                                             Start mini-server for multi-terminal control
   pcat serv connect <id_or_name>            Connect interactive client terminal to mini-server
   pcat serv exec <id_or_name> <command...>  Run a command on a running mini-server
   pcat serv bg <id_or_name> <command...>    Run a background job with an ID on mini-server
   pcat serv jobs <id_or_name>               List background jobs on mini-server
   pcat serv kill <id_or_name> <job_id>      Kill a background job by ID
+  pcat serv job restart <server> <job_id>   Restart a job and keep its ID
+  pcat serv job del <server> <job_id>       Stop and delete a job
   pcat serv snap <id_or_name> <create|list|restore> [name]
                                             Manage workspace snapshots on mini-server
   pcat serv push <id_or_name> <local> [remote]
@@ -132,6 +191,19 @@ BUILTIN_COMMANDS = (
     "pack",
     "profiles",
     "inspect",
+    "verify",
+    "diff",
+    "doctor",
+    "audit",
+    "signing-keygen",
+    "sign",
+    "verify-signature",
+    "snapshot",
+    "vault",
+    "clean",
+    "compare",
+    "duplicates",
+    "task",
     "merge",
     "split",
     "plugins",
@@ -253,7 +325,7 @@ def _parse_new_invocation(raw_args: list[str]) -> tuple[str | None, list[str], s
     if not names:
         raise ValueError("Specify at least one project name: pcat new <name1> [name2...]")
     cfg = load_config()
-    known_templates = {"py-cli", "script", "mod", "box", "serv"} | set(cfg.custom_templates.keys())
+    known_templates = BUILTIN_TEMPLATE_NAMES | set(cfg.custom_templates.keys())
     if len(names) >= 2 and names[0].lower() in known_templates:
         return names[0].lower(), names[1:], output_dir, force, False
     return None, names, output_dir, force, False
@@ -268,6 +340,59 @@ def _print_profiles() -> int:
         exec_flag = spec.get("executable", True)
         print(f"  {p_name:<12} [chunk_kb={chunk_kb}, executable={exec_flag}] - {desc}")
     return 0
+
+
+def _print_snapshot_changes(changes) -> None:
+    if not changes.added and not changes.modified and not changes.deleted:
+        print("No changes.")
+        return
+    for item in changes.added:
+        print(f"  + {item['path']} ({item['size']} B)")
+    for item in changes.modified:
+        print(
+            f"  * {item['path']} ({item['current_size']} B -> {item['snapshot_size']} B)"
+        )
+    for item in changes.deleted:
+        print(f"  - {item['path']} ({item['size']} B)")
+
+
+def _confirm_action(prompt: str) -> bool:
+    try:
+        answer = input(f"{prompt} [y/N] ").strip().lower()
+    except EOFError:
+        return False
+    return answer in ("y", "yes")
+
+
+def _confirm_project_launch(action: str) -> bool:
+    print(
+        "[WARNING] pcat does not sandbox launched code or restrict filesystem access. "
+        "It runs with the current user's permissions."
+    )
+    return _confirm_action(f"{action}?")
+
+
+def _confirm_server_action(target: str, action: str) -> bool:
+    rec = _find_serv(_refresh_serv_statuses(_load_serv_state()), target)
+    if rec.unblock:
+        return True
+    return _confirm_project_launch(action)
+
+
+def _megabytes_to_kilobytes(value: str) -> int:
+    try:
+        return int(value) * 1024
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("chunk size in MB must be an integer") from exc
+
+
+def _format_created_at(value: object) -> str:
+    if not isinstance(value, (int, float)):
+        return "-"
+    try:
+        return datetime.fromtimestamp(value).astimezone().isoformat(timespec="seconds")
+    except (OSError, OverflowError, ValueError):
+        return f"{value} (invalid timestamp)"
 
 
 def _print_plugins() -> int:
@@ -288,42 +413,215 @@ def _print_plugins() -> int:
     return 0
 
 
-def _build_parser() -> argparse.ArgumentParser:
+def _build_parser(include_plugins: bool = True) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="pcat", add_help=False)
     sub = parser.add_subparsers(dest="command")
 
     p_pack = sub.add_parser("pack")
     p_pack.add_argument("source", nargs="?", default=None, help="Project directory or file to pack")
     p_pack.add_argument("-o", "--output", default=None, help="Output folder or base .pcat path")
-    p_pack.add_argument("--key", default=None, help="Obfuscation key (defaults to config)")
-    p_pack.add_argument(
+    p_pack.add_argument("-k", "--key", default=None, help="Obfuscation key (defaults to config)")
+    pack_chunk_args = p_pack.add_mutually_exclusive_group()
+    pack_chunk_args.add_argument(
+        "-ck",
         "--chunk-kb",
+        dest="chunk_kb",
         type=int,
         default=None,
+        metavar="KB",
         help="Split module size in KB (0 or -1 = single chunk)",
     )
-    p_pack.add_argument("--entry", default=None, help="Entry point file inside project (e.g. main.py)")
+    pack_chunk_args.add_argument(
+        "-cm",
+        "--chunk-mb",
+        dest="chunk_kb",
+        type=_megabytes_to_kilobytes,
+        metavar="MB",
+        help="Split module size in MB (1 MB = 1024 KB)",
+    )
+    p_pack.add_argument("-e", "--entry", default=None, help="Entry point file inside project")
     p_pack.add_argument(
+        "-do",
         "--data-only",
         action="store_true",
         help="Mark archive as data-only (cannot be launched via 'pcat run')",
     )
-    p_pack.add_argument("--profile", default=None, help="Named build profile (dev, release, data, or custom)")
-    p_pack.add_argument("--list-profiles", action="store_true", help="List build profiles with descriptions")
+    p_pack.add_argument("-pr", "--profile", default=None, help="Named build profile (dev, release, data, or custom)")
+    p_pack.add_argument("-lp", "--list-profiles", action="store_true", help="List build profiles with descriptions")
+    p_pack.add_argument("-w", "--workers", type=int, default=None, help="Parallel file reads and hashing (default: CPU count)")
+    p_pack.add_argument("-v", "--version", dest="project_version", default=None, help="Project version to record in the archive")
+    p_pack.add_argument("-nt", "--note", default=None, help="Release note to record in the archive")
+    p_pack.add_argument(
+        "-ex",
+        "--exclude",
+        action="append",
+        default=None,
+        help="Exclude a relative-path glob (can be specified more than once)",
+    )
+    p_pack.add_argument(
+        "-dr",
+        "--dry-run",
+        action="store_true",
+        help="List included files and estimate packed size without writing an archive",
+    )
+    p_pack.add_argument(
+        "-in",
+        "--incremental",
+        action="store_true",
+        help="Cache per-file compression results for reuse in later builds",
+    )
 
     sub.add_parser("profiles")
 
     p_inspect = sub.add_parser("inspect")
     p_inspect.add_argument("archive", help="Path to index .pcat file")
-    p_inspect.add_argument("--key", default=None, help="Obfuscation key (defaults to config)")
-    p_inspect.add_argument("--json", action="store_true", help="Output inspection report as JSON")
+    p_inspect.add_argument("-k", "--key", default=None, help="Obfuscation key (defaults to config)")
+    p_inspect.add_argument("-j", "--json", action="store_true", help="Output inspection report as JSON")
+
+    p_verify = sub.add_parser("verify")
+    p_verify.add_argument("archive", help="Path to index .pcat file")
+    p_verify.add_argument("-k", "--key", default=None, help="Obfuscation key (defaults to config)")
+
+    p_diff = sub.add_parser("diff")
+    p_diff.add_argument("left", help="First .pcat archive")
+    p_diff.add_argument("right", help="Second .pcat archive")
+    p_diff.add_argument("-k", "--key", default=None, help="Obfuscation key (defaults to config)")
+    p_diff.add_argument("-j", "--json", action="store_true", help="Output comparison report as JSON")
+
+    p_doctor = sub.add_parser("doctor")
+    p_doctor.add_argument("-a", "--archive", default=None, help="Optional .pcat archive to verify")
+    p_doctor.add_argument("-k", "--key", default=None, help="Obfuscation key for --archive")
+
+    p_audit = sub.add_parser("audit")
+    p_audit.add_argument("directory", help="Project directory to inspect")
+    p_audit.add_argument(
+        "-m",
+        "--max-file-mb",
+        type=int,
+        default=100,
+        metavar="MB",
+        help="Warn about files larger than this size (default: 100 MB)",
+    )
+    p_audit.add_argument(
+        "-ex",
+        "--exclude",
+        action="append",
+        default=None,
+        help="Exclude a relative-path glob (can be specified more than once)",
+    )
+    p_audit.add_argument("-e", "--entry", default=None, help="Declared entry point to treat as expected")
+    p_audit.add_argument("-j", "--json", action="store_true", help="Output audit report as JSON")
+
+    p_keygen = sub.add_parser("signing-keygen")
+    p_keygen.add_argument(
+        "-o",
+        "--output",
+        default=str(DEFAULT_SIGNING_KEY_FILE),
+        help="Destination key file (default: ~/.pcat/signing.key)",
+    )
+
+    p_sign = sub.add_parser("sign")
+    p_sign.add_argument("archive", help="Archive index file to sign")
+    p_sign.add_argument(
+        "-sk",
+        "--key-file",
+        default=str(DEFAULT_SIGNING_KEY_FILE),
+        help="HMAC secret key file (default: ~/.pcat/signing.key)",
+    )
+    p_sign.add_argument("-sf", "--signature", default=None, help="Signature sidecar output path")
+    p_sign.add_argument("-ak", "--archive-key", default=None, help="Archive obfuscation key")
+
+    p_signature_verify = sub.add_parser("verify-signature")
+    p_signature_verify.add_argument("archive", help="Archive index file to verify")
+    p_signature_verify.add_argument(
+        "-sk",
+        "--key-file",
+        default=str(DEFAULT_SIGNING_KEY_FILE),
+        help="HMAC secret key file (default: ~/.pcat/signing.key)",
+    )
+    p_signature_verify.add_argument("-sf", "--signature", default=None, help="Signature sidecar path")
+    p_signature_verify.add_argument("-ak", "--archive-key", default=None, help="Archive obfuscation key")
+
+    p_snapshot = sub.add_parser("snapshot")
+    snapshot_sub = p_snapshot.add_subparsers(dest="snapshot_action")
+    p_snapshot_create = snapshot_sub.add_parser("create")
+    p_snapshot_create.add_argument("project", help="Project directory to snapshot")
+    p_snapshot_list = snapshot_sub.add_parser("list")
+    p_snapshot_list.add_argument("project", help="Project directory")
+    p_snapshot_diff = snapshot_sub.add_parser("diff")
+    p_snapshot_diff.add_argument("project", help="Project directory")
+    p_snapshot_diff.add_argument("-fr", "--from", dest="snapshot_id", required=True, help="Snapshot ID")
+    p_snapshot_restore = snapshot_sub.add_parser("restore")
+    p_snapshot_restore.add_argument("project", help="Project directory")
+    p_snapshot_restore.add_argument("-fr", "--from", dest="snapshot_id", required=True, help="Snapshot ID")
+    p_snapshot_restore.add_argument("-pv", "--preview", action="store_true", help="Show changes without restoring")
+    p_snapshot_restore.add_argument("-d", "--delete", action="store_true", help="Delete files added after the snapshot")
+    p_snapshot_restore.add_argument("-y", "--yes", action="store_true", help="Skip the restore confirmation")
+
+    p_vault = sub.add_parser("vault")
+    vault_sub = p_vault.add_subparsers(dest="vault_action")
+    p_vault_add = vault_sub.add_parser("add")
+    p_vault_add.add_argument("archive", help="Archive index file")
+    p_vault_add.add_argument("-k", "--key", default=None, help="Archive key")
+    vault_sub.add_parser("list")
+    p_vault_find = vault_sub.add_parser("find")
+    p_vault_find.add_argument("query", help="Project name, version, or entry ID")
+    p_vault_remove = vault_sub.add_parser("remove")
+    p_vault_remove.add_argument("entry_id", help="Vault entry ID")
+    p_vault_remove.add_argument("-y", "--yes", action="store_true", help="Skip confirmation")
+
+    p_clean = sub.add_parser("clean")
+    p_clean.add_argument(
+        "directory",
+        nargs="?",
+        default=".",
+        help="Directory containing .pcat indexes and modules",
+    )
+    p_clean.add_argument("-k", "--key", default=None, help="Archive key used to read indexes")
+    p_clean.add_argument("-y", "--yes", action="store_true", help="Delete orphaned modules after listing them")
+    p_clean.add_argument("-c", "--cache", action="store_true", help="Remove cached incremental-compression data instead")
+
+    p_compare = sub.add_parser("compare")
+    p_compare.add_argument("archive", help="Archive index file")
+    p_compare.add_argument("directory", help="Project directory to compare")
+    p_compare.add_argument("-k", "--key", default=None, help="Archive key")
+
+    p_duplicates = sub.add_parser("duplicates")
+    p_duplicates.add_argument("directory", help="Project directory to scan")
+
+    p_task = sub.add_parser("task")
+    task_sub = p_task.add_subparsers(dest="task_action")
+    p_task_list = task_sub.add_parser("list")
+    p_task_list.add_argument("project", nargs="?", default=".", help="Project directory")
+    p_task_run = task_sub.add_parser("run")
+    p_task_run.add_argument("name", help="Task name from pcat.json")
+    p_task_run.add_argument("project", nargs="?", default=".", help="Project directory")
+    p_task_run.add_argument("-y", "--yes", action="store_true", help="Run without confirmation")
 
     p_merge = sub.add_parser("merge")
     p_merge.add_argument("output", help="Merged output .pcat path or directory")
     p_merge.add_argument("archives", nargs="+", help="Source .pcat index files to merge")
-    p_merge.add_argument("--key", default=None, help="Obfuscation key (defaults to config)")
-    p_merge.add_argument("--chunk-kb", type=int, default=None, help="Output chunk size in KB")
+    p_merge.add_argument("-k", "--key", default=None, help="Obfuscation key (defaults to config)")
+    merge_chunk_args = p_merge.add_mutually_exclusive_group()
+    merge_chunk_args.add_argument(
+        "-ck",
+        "--chunk-kb",
+        dest="chunk_kb",
+        type=int,
+        default=None,
+        metavar="KB",
+        help="Output chunk size in KB",
+    )
+    merge_chunk_args.add_argument(
+        "-cm",
+        "--chunk-mb",
+        dest="chunk_kb",
+        type=_megabytes_to_kilobytes,
+        metavar="MB",
+        help="Output chunk size in MB (1 MB = 1024 KB)",
+    )
     p_merge.add_argument(
+        "-oc",
         "--on-conflict",
         default="error",
         choices=["error", "overwrite", "prefix"],
@@ -333,9 +631,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p_split = sub.add_parser("split")
     p_split.add_argument("archive", help="Path to index .pcat file to split")
     p_split.add_argument("-o", "--output", default=None, help="Output directory for split .pcat modules")
-    p_split.add_argument("--key", default=None, help="Obfuscation key (defaults to config)")
-    p_split.add_argument("--per-file", action="store_true", help="Create one .pcat module per packed file")
-    p_split.add_argument("--parts", type=int, default=None, help="Target number of split modules")
+    p_split.add_argument("-k", "--key", default=None, help="Obfuscation key (defaults to config)")
+    p_split.add_argument("-pf", "--per-file", action="store_true", help="Create one .pcat module per packed file")
+    p_split.add_argument("-p", "--parts", type=int, default=None, help="Target number of split modules")
 
     sub.add_parser("plugins")
     p_plugin = sub.add_parser("plugin")
@@ -347,52 +645,64 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_run = sub.add_parser("run")
     p_run.add_argument("archive", help="Path to index .pcat file")
-    p_run.add_argument("--key", default=None, help="Obfuscation key (defaults to config)")
-    p_run.add_argument("--entry", default=None, help="Override entry point file")
+    p_run.add_argument("-k", "--key", default=None, help="Obfuscation key (defaults to config)")
+    p_run.add_argument("-e", "--entry", default=None, help="Override entry point file")
+    p_run.add_argument("-pr", "--profile", default=None, help="Named run profile from the project's pcat.json")
     p_run.add_argument("extra_args", nargs=argparse.REMAINDER, help="Arguments passed to script")
 
     p_unpack = sub.add_parser("unpack")
     p_unpack.add_argument("archive", help="Path to index .pcat file")
     p_unpack.add_argument("-o", "--output", default=None, help="Destination directory")
-    p_unpack.add_argument("--key", default=None, help="Obfuscation key (defaults to config)")
+    p_unpack.add_argument("-k", "--key", default=None, help="Obfuscation key (defaults to config)")
+    p_unpack.add_argument(
+        "-i",
+        "--include",
+        action="append",
+        default=None,
+        help="Extract matching relative-path glob (can be specified more than once)",
+    )
 
     p_info = sub.add_parser("info")
     p_info.add_argument("archive", help="Path to index .pcat file")
-    p_info.add_argument("--key", default=None, help="Obfuscation key (defaults to config)")
+    p_info.add_argument("-k", "--key", default=None, help="Obfuscation key (defaults to config)")
 
     p_box = sub.add_parser("box")
     box_sub = p_box.add_subparsers(dest="box_action")
     p_box_up = box_sub.add_parser("up")
     p_box_up.add_argument("source", help="Project directory or .pcat archive")
-    p_box_up.add_argument("--key", default=None, help="Obfuscation key for .pcat")
-    p_box_up.add_argument("--venv", action="store_true", help="Create isolated venv and install requirements.txt")
+    p_box_up.add_argument("-k", "--key", default=None, help="Obfuscation key for .pcat")
+    p_box_up.add_argument("-ve", "--venv", action="store_true", help="Create isolated venv and install requirements.txt")
+    p_box_up.add_argument("-y", "--yes", action="store_true", help="Skip the launch confirmation")
 
     p_box_run = box_sub.add_parser("run")
     p_box_run.add_argument("source", help="Project directory or .pcat archive")
-    p_box_run.add_argument("--key", default=None, help="Obfuscation key for .pcat")
-    p_box_run.add_argument("--venv", action="store_true", help="Create isolated venv and install requirements.txt")
-    p_box_run.add_argument("--keep", action="store_true", help="Keep workspace copy after run")
+    p_box_run.add_argument("-k", "--key", default=None, help="Obfuscation key for .pcat")
+    p_box_run.add_argument("-ve", "--venv", action="store_true", help="Create isolated venv and install requirements.txt")
+    p_box_run.add_argument("-kp", "--keep", action="store_true", help="Keep workspace copy after run")
+    p_box_run.add_argument("-y", "--yes", action="store_true", help="Skip the launch confirmation")
     p_box_run.add_argument("extra_args", nargs=argparse.REMAINDER, help="Arguments passed to entry")
 
     box_sub.add_parser("ps")
     p_box_logs = box_sub.add_parser("logs")
     p_box_logs.add_argument("target", help="Box ID or name")
-    p_box_logs.add_argument("--tail", type=int, default=50, help="Number of last log lines")
+    p_box_logs.add_argument("-t", "--tail", type=int, default=50, help="Number of last log lines")
     p_box_stop = box_sub.add_parser("stop")
     p_box_stop.add_argument("target", help="Box ID or name")
     p_box_rm = box_sub.add_parser("rm")
     p_box_rm.add_argument("target", help="Box ID or name")
-    p_box_rm.add_argument("--force", action="store_true", help="Force stop and remove running box")
+    p_box_rm.add_argument("-f", "--force", action="store_true", help="Force stop and remove running box")
 
     p_serv = sub.add_parser("serv")
     serv_sub = p_serv.add_subparsers(dest="serv_action")
     p_serv_start = serv_sub.add_parser("start")
     p_serv_start.add_argument("source", nargs="?", default=None, help="Optional project directory or .pcat archive")
-    p_serv_start.add_argument("--name", default=None, help="Mini-server name")
-    p_serv_start.add_argument("--host", default="127.0.0.1", help="Bind host (default 127.0.0.1)")
-    p_serv_start.add_argument("--port", type=int, default=0, help="Bind port (0 = auto)")
-    p_serv_start.add_argument("--key", default=None, help="Obfuscation key for .pcat")
-    p_serv_start.add_argument("--fg", action="store_true", help="Run server in foreground")
+    p_serv_start.add_argument("-n", "--name", default=None, help="Mini-server name")
+    p_serv_start.add_argument("-ho", "--host", default="127.0.0.1", help="Bind host (default 127.0.0.1)")
+    p_serv_start.add_argument("-p", "--port", type=int, default=0, help="Bind port (0 = auto)")
+    p_serv_start.add_argument("-k", "--key", default=None, help="Obfuscation key for .pcat")
+    p_serv_start.add_argument("-fg", "--fg", action="store_true", help="Run server in foreground")
+    p_serv_start.add_argument("-y", "--yes", action="store_true", help="Skip the launch confirmation")
+    p_serv_start.add_argument("-ub", "--unblock", action="store_true", help="Disable confirmations for this server")
 
     p_serv_conn = serv_sub.add_parser("connect")
     p_serv_conn.add_argument("target", help="Server ID or name")
@@ -411,6 +721,15 @@ def _build_parser() -> argparse.ArgumentParser:
     p_serv_kill = serv_sub.add_parser("kill")
     p_serv_kill.add_argument("target", help="Server ID or name")
     p_serv_kill.add_argument("job_id", help="Job ID (e.g. job_1)")
+
+    p_serv_job = serv_sub.add_parser("job")
+    job_sub = p_serv_job.add_subparsers(dest="job_action")
+    p_serv_job_restart = job_sub.add_parser("restart")
+    p_serv_job_restart.add_argument("target", help="Server ID or name")
+    p_serv_job_restart.add_argument("job_id", help="Job ID (e.g. job_1)")
+    p_serv_job_del = job_sub.add_parser("del")
+    p_serv_job_del.add_argument("target", help="Server ID or name")
+    p_serv_job_del.add_argument("job_id", help="Job ID (e.g. job_1)")
 
     p_serv_snap = serv_sub.add_parser("snap")
     p_serv_snap.add_argument("target", help="Server ID or name")
@@ -431,26 +750,26 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_serv_logs = serv_sub.add_parser("logs")
     p_serv_logs.add_argument("target", help="Server ID or name")
-    p_serv_logs.add_argument("--tail", type=int, default=50, help="Number of last log lines")
+    p_serv_logs.add_argument("-t", "--tail", type=int, default=50, help="Number of last log lines")
 
     p_serv_follow = serv_sub.add_parser("follow")
     p_serv_follow.add_argument("target", help="Server ID or name")
-    p_serv_follow.add_argument("--tail", type=int, default=20, help="Initial tail lines count")
+    p_serv_follow.add_argument("-t", "--tail", type=int, default=20, help="Initial tail lines count")
 
     p_serv_stop = serv_sub.add_parser("stop")
     p_serv_stop.add_argument("target", help="Server ID or name")
 
     p_serv_rm = serv_sub.add_parser("rm")
     p_serv_rm.add_argument("targets", nargs="+")
-    p_serv_rm.add_argument("--keep-files", action="store_true")
+    p_serv_rm.add_argument("-kf", "--keep-files", action="store_true")
 
     p_serv_procs = serv_sub.add_parser("procs")
-    p_serv_procs.add_argument("--kill-all", action="store_true")
+    p_serv_procs.add_argument("-ka", "--kill-all", action="store_true")
 
     p_serv_del = serv_sub.add_parser("del", help="Delete a mini-server after confirmation")
     p_serv_del.add_argument("target", help="Server ID or name")
     p_serv_del.add_argument("-y", "--yes", action="store_true", help="Skip confirmation prompt")
-    p_serv_del.add_argument("--keep-files", action="store_true", help="Keep server directory on disk")
+    p_serv_del.add_argument("-kf", "--keep-files", action="store_true", help="Keep server directory on disk")
     
     p_cfg = sub.add_parser("config")
     cfg_sub = p_cfg.add_subparsers(dest="cfg_action")
@@ -468,13 +787,14 @@ def _build_parser() -> argparse.ArgumentParser:
     p_tpl_rm.add_argument("name")
     cfg_sub.add_parser("reset")
 
-    mgr = get_plugin_manager()
-    for cmd_name, reg_cmd in sorted(mgr.commands.items()):
-        if cmd_name in BUILTIN_COMMANDS:
-            continue
-        p_ext = sub.add_parser(cmd_name, help=reg_cmd.help)
-        if reg_cmd.parser_setup is not None:
-            reg_cmd.parser_setup(p_ext)
+    if include_plugins:
+        mgr = get_plugin_manager()
+        for cmd_name, reg_cmd in sorted(mgr.commands.items()):
+            if cmd_name in BUILTIN_COMMANDS:
+                continue
+            p_ext = sub.add_parser(cmd_name, help=reg_cmd.help)
+            if reg_cmd.parser_setup is not None:
+                reg_cmd.parser_setup(p_ext)
 
     return parser
 
@@ -512,10 +832,10 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[ERR] {exc}")
             return 1
 
-    mgr = get_plugin_manager()
-    known_cmds = BUILTIN_COMMANDS + tuple(mgr.commands.keys())
+    mgr = None if args[0] == "doctor" else get_plugin_manager()
+    known_cmds = BUILTIN_COMMANDS + (tuple(mgr.commands.keys()) if mgr is not None else ())
     if args[0] in known_cmds:
-        parser = _build_parser()
+        parser = _build_parser(include_plugins=mgr is not None)
         try:
             ns = parser.parse_args(args)
         except SystemExit as exc:
@@ -543,6 +863,50 @@ def main(argv: list[str] | None = None) -> int:
                     print("[ERR] Source path is required for 'pcat pack <source>'")
                     return 1
                 exec_flag: bool | None = False if ns.data_only else None
+                if ns.dry_run:
+                    preview, used_profile, output_base = preview_with_profile(
+                        source_path=ns.source,
+                        profile_name=ns.profile,
+                        output_base=ns.output,
+                        key=ns.key,
+                        chunk_size_kb=ns.chunk_kb,
+                        entry_point=ns.entry,
+                        executable=exec_flag,
+                        exclude_patterns=ns.exclude,
+                        workers=ns.workers,
+                        project_version=ns.project_version,
+                        note=ns.note,
+                        incremental=ns.incremental,
+                    )
+                    target = (
+                        Path(output_base).resolve()
+                        if output_base is not None
+                        else (Path.cwd() / "dist_pcat")
+                    )
+                    output_index = (
+                        target
+                        if target.suffix.lower() == ".pcat"
+                        else target / f"{preview.project}.pcat"
+                    )
+                    print(f"[DRY RUN] Output index : {output_index}")
+                    if used_profile:
+                        print(f"[DRY RUN] Profile     : {used_profile}")
+                    print(f"[DRY RUN] Files       : {len(preview.files)}")
+                    for rel_path, file_size in preview.files:
+                        print(f"  - {rel_path} ({file_size} B)")
+                    print(f"[DRY RUN] Raw size    : {preview.raw_bytes} B")
+                    print(f"[DRY RUN] Compressed  : {preview.compressed_bytes} B")
+                    print(
+                        f"[DRY RUN] Est. archive: ~{preview.estimated_packed_bytes} B "
+                        f"({preview.chunk_count} module(s))"
+                    )
+                    print(
+                        f"[DRY RUN] Executable  : "
+                        f"{'yes' if preview.executable else 'no (data-only)'}"
+                    )
+                    print(f"[DRY RUN] Entry point : {preview.entry_point or '-'}")
+                    return 0
+
                 res, used_profile = pack_with_profile(
                     source_path=ns.source,
                     profile_name=ns.profile,
@@ -551,6 +915,11 @@ def main(argv: list[str] | None = None) -> int:
                     chunk_size_kb=ns.chunk_kb,
                     entry_point=ns.entry,
                     executable=exec_flag,
+                    exclude_patterns=ns.exclude,
+                    workers=ns.workers,
+                    project_version=ns.project_version,
+                    note=ns.note,
+                    incremental=ns.incremental,
                 )
                 print(f"[PACKED] Index      : {res.index_path}")
                 if used_profile:
@@ -562,6 +931,291 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"[PACKED] Size       : {res.raw_bytes} B -> {res.packed_bytes} B")
                 return 0
 
+            if ns.command == "diff":
+                report = diff_archives(ns.left, ns.right, key=ns.key)
+                if ns.json:
+                    print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
+                    return 0
+
+                print(f"Left archive  : {report.left_archive}")
+                print(f"Right archive : {report.right_archive}")
+                if report.only_left:
+                    print("Only in left:")
+                    for item in report.only_left:
+                        print(f"  - {item['path']} ({item['size']} B, sha256={item['sha256']})")
+                if report.only_right:
+                    print("Only in right:")
+                    for item in report.only_right:
+                        print(f"  + {item['path']} ({item['size']} B, sha256={item['sha256']})")
+                if report.changed:
+                    print("Changed:")
+                    for item in report.changed:
+                        print(
+                            f"  * {item['path']}: {item['left_size']} B -> {item['right_size']} B"
+                        )
+                        print(f"      left  sha256={item['left_sha256']}")
+                        print(f"      right sha256={item['right_sha256']}")
+                print(f"Unchanged files: {report.unchanged_count}")
+                if not report.only_left and not report.only_right and not report.changed:
+                    print("No file-content differences.")
+                return 0
+
+            if ns.command == "doctor":
+                report = run_doctor(archive=ns.archive, key=ns.key)
+                for check in report.checks:
+                    print(f"[{check.status}] {check.name}: {check.message}")
+                return 0 if report.ok else 1
+
+            if ns.command == "audit":
+                if ns.max_file_mb < 1:
+                    raise ValueError("--max-file-mb must be a positive integer")
+                report = audit_project(
+                    ns.directory,
+                    max_file_bytes=ns.max_file_mb * 1024 * 1024,
+                    exclude_patterns=ns.exclude,
+                    entry_point=ns.entry,
+                )
+                if ns.json:
+                    print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
+                else:
+                    print(f"Project      : {report.root}")
+                    print(f"Files scanned: {report.files_scanned}")
+                    print(f"Large-file limit: {report.max_file_bytes} B")
+                    if not report.findings:
+                        print("No audit findings.")
+                    for finding in report.findings:
+                        print(
+                            f"[{finding.severity}] {finding.code}: "
+                            f"{finding.path} — {finding.message}"
+                        )
+                    print(f"Findings     : {len(report.findings)}")
+                return 1 if report.has_errors else 0
+
+            if ns.command == "signing-keygen":
+                key_path = generate_signing_key(ns.output)
+                print(f"[KEY GENERATED] {key_path}")
+                print("Keep this key private and provide the same key file to signature verifiers.")
+                return 0
+
+            if ns.command == "sign":
+                signature_path = sign_archive(
+                    ns.archive,
+                    key_file=ns.key_file,
+                    signature_file=ns.signature,
+                    archive_key=ns.archive_key,
+                )
+                print(f"[SIGNED] {ns.archive}")
+                print(f"[SIGNATURE] {signature_path}")
+                return 0
+
+            if ns.command == "verify-signature":
+                valid = verify_archive_signature(
+                    ns.archive,
+                    key_file=ns.key_file,
+                    signature_file=ns.signature,
+                    archive_key=ns.archive_key,
+                )
+                if valid:
+                    print(f"[SIGNATURE VALID] {ns.archive}")
+                    return 0
+                print(f"[SIGNATURE INVALID] {ns.archive}")
+                return 1
+
+            if ns.command == "snapshot":
+                if ns.snapshot_action == "create":
+                    record = create_snapshot(ns.project)
+                    print(
+                        f"[SNAPSHOT] {record.snapshot_id} "
+                        f"({record.file_count} file(s), {record.total_bytes} B)"
+                    )
+                    return 0
+                if ns.snapshot_action == "list":
+                    records = list_snapshots(ns.project)
+                    if not records:
+                        print("No snapshots found.")
+                        return 0
+                    for record in records:
+                        print(
+                            f"{record.snapshot_id}  {record.created_at}  "
+                            f"{record.file_count} file(s)  {record.total_bytes} B"
+                        )
+                    return 0
+                if ns.snapshot_action == "diff":
+                    changes = compare_snapshot(ns.project, ns.snapshot_id)
+                    _print_snapshot_changes(changes)
+                    return 0
+                if ns.snapshot_action == "restore":
+                    changes = restore_snapshot(
+                        ns.project,
+                        ns.snapshot_id,
+                        delete_extra=ns.delete,
+                        preview=True,
+                    )
+                    print("Restore plan:")
+                    for item in changes.deleted:
+                        print(f"  + restore {item['path']} ({item['size']} B)")
+                    for item in changes.modified:
+                        print(
+                            f"  * replace {item['path']} "
+                            f"({item['current_size']} B -> {item['snapshot_size']} B)"
+                        )
+                    if ns.delete:
+                        for item in changes.added:
+                            print(f"  - delete {item['path']} ({item['size']} B)")
+                    elif changes.added:
+                        print(f"  = keep {len(changes.added)} file(s) created after this snapshot")
+                    if ns.preview:
+                        return 0
+                    if not changes.deleted and not changes.modified and not (ns.delete and changes.added):
+                        print("Project already matches this snapshot.")
+                        return 0
+                    if not ns.yes and not _confirm_action("Apply this restore plan?"):
+                        print("Restore cancelled.")
+                        return 1
+                    restore_snapshot(
+                        ns.project,
+                        ns.snapshot_id,
+                        delete_extra=ns.delete,
+                    )
+                    print("[RESTORED] Snapshot applied.")
+                    return 0
+                print("[ERR] Usage: pcat snapshot {create|list|diff|restore} ...")
+                return 1
+
+            if ns.command == "vault":
+                if ns.vault_action == "add":
+                    record = add_to_vault(ns.archive, key=ns.key)
+                    print(
+                        f"[VAULT ADDED] {record['id']}  {record['project']} "
+                        f"({record['files']} file(s), {record['size']} B)"
+                    )
+                    return 0
+                if ns.vault_action in ("list", "find"):
+                    records = list_vault(ns.query if ns.vault_action == "find" else None)
+                    if not records:
+                        print("No matching archives found.")
+                        return 0
+                    for record in records:
+                        version_label = f" v{record['version']}" if record.get("version") else ""
+                        print(
+                            f"{record['id']}  {record['project']}{version_label}  "
+                            f"{record['files']} file(s)  {record['size']} B"
+                        )
+                    return 0
+                if ns.vault_action == "remove":
+                    matches = [item for item in list_vault() if item["id"] == ns.entry_id]
+                    if not matches:
+                        raise KeyError(f"Vault entry not found: {ns.entry_id}")
+                    if not ns.yes and not _confirm_action(
+                        f"Remove {matches[0]['project']} ({ns.entry_id}) from the local vault?"
+                    ):
+                        print("Removal cancelled.")
+                        return 1
+                    remove_from_vault(ns.entry_id)
+                    print(f"[VAULT REMOVED] {ns.entry_id}")
+                    return 0
+                print("[ERR] Usage: pcat vault {add|list|find|remove} ...")
+                return 1
+
+            if ns.command == "clean":
+                if ns.cache:
+                    file_count, size_bytes = pack_cache_stats()
+                    print(f"Incremental pack cache: {file_count} file(s), {size_bytes} B")
+                    if not file_count:
+                        return 0
+                    if not ns.yes:
+                        print("Nothing deleted. Pass --yes to clear the cache.")
+                        return 0
+                    clear_pack_cache()
+                    print("[CLEANED] Incremental pack cache removed.")
+                    return 0
+                orphaned = find_orphaned_chunks(ns.directory, key=ns.key)
+                if not orphaned:
+                    print("No orphaned .pcat modules found.")
+                    return 0
+                print(f"Orphaned module(s) in {Path(ns.directory).resolve()}:")
+                for path in orphaned:
+                    print(f"  {path.name} ({path.stat().st_size} B)")
+                if not ns.yes:
+                    print("Nothing deleted. Pass --yes to remove the listed modules.")
+                    return 0
+                for path in orphaned:
+                    path.unlink()
+                print(f"[CLEANED] Removed {len(orphaned)} orphaned module(s).")
+                return 0
+
+            if ns.command == "compare":
+                report = compare_archive_to_directory(ns.archive, ns.directory, key=ns.key)
+                print(f"Archive   : {report.archive}")
+                print(f"Directory : {report.directory}")
+                if report.only_archive:
+                    print("Only in archive:")
+                    for item in report.only_archive:
+                        print(f"  - {item['path']} ({item['size']} B)")
+                if report.only_directory:
+                    print("Only in directory:")
+                    for item in report.only_directory:
+                        print(f"  + {item['path']} ({item['size']} B)")
+                if report.changed:
+                    print("Changed:")
+                    for item in report.changed:
+                        print(
+                            f"  * {item['path']}: {item['archive_size']} B -> "
+                            f"{item['directory_size']} B"
+                        )
+                print(f"Unchanged files: {report.unchanged_count}")
+                return 0
+
+            if ns.command == "duplicates":
+                groups = find_duplicate_files(ns.directory)
+                if not groups:
+                    print("No duplicate files found.")
+                    return 0
+                for group in groups:
+                    print(f"{group[0]['size']} B  sha256={group[0]['sha256']}")
+                    for item in group:
+                        print(f"  {item['path']}")
+                print(f"Duplicate groups: {len(groups)}")
+                return 0
+
+            if ns.command == "task":
+                if ns.task_action == "list":
+                    tasks = get_tasks(ns.project)
+                    if not tasks:
+                        print("No tasks configured in pcat.json.")
+                        return 0
+                    for name, commands in sorted(tasks.items()):
+                        rendered = " && ".join(" ".join(command) for command in commands)
+                        print(f"{name}: {rendered}")
+                    return 0
+                if ns.task_action == "run":
+                    tasks = get_tasks(ns.project)
+                    if ns.name not in tasks:
+                        raise KeyError(f"Task not found: {ns.name}")
+                    commands = tasks[ns.name]
+                    print(f"Task '{ns.name}' will run {len(commands)} command(s):")
+                    for command in commands:
+                        print(f"  {' '.join(command)}")
+                    if not ns.yes and not _confirm_action("Run this configured task?"):
+                        print("Task cancelled.")
+                        return 1
+                    return run_task(ns.project, ns.name)
+                print("[ERR] Usage: pcat task {list|run <name> [project]}")
+                return 1
+
+            if ns.command == "verify":
+                rep = inspect_archive(ns.archive, key=ns.key)
+                if rep.ok:
+                    print(
+                        f"[VERIFIED] {rep.index_path} "
+                        f"({len(rep.files)} file(s), {len(rep.chunks)} chunk(s))"
+                    )
+                    return 0
+                print(f"[VERIFY FAILED] {rep.index_path}")
+                for issue in rep.issues:
+                    print(f"  [ERR] {issue}")
+                return 1
+
             if ns.command == "inspect":
                 rep = inspect_archive(ns.archive, key=ns.key)
                 if ns.json:
@@ -569,12 +1223,17 @@ def main(argv: list[str] | None = None) -> int:
                     return 0 if rep.ok else 1
                 print(f"Archive     : {rep.index_path}")
                 print(f"Project     : {rep.project}")
+                print(f"Version     : {rep.project_version or '-'}")
+                if rep.note:
+                    print(f"Note        : {rep.note}")
+                print(f"Created     : {_format_created_at(rep.created_at)}")
                 print(f"Profile     : {rep.profile or '-'}")
                 print(f"Executable  : {'yes' if rep.executable else 'no (data-only)'}")
                 print(f"Entry point : {rep.entry_point or '-'}")
                 print(
                     f"Sizes       : raw={rep.raw_bytes} B | compressed={rep.compressed_bytes} B | "
-                    f"index={rep.index_bytes} B | chunks={rep.chunks_total_bytes} B"
+                    f"index={rep.index_bytes} B | chunks={rep.chunks_total_bytes} B | "
+                    f"archive={rep.archive_bytes} B"
                 )
                 print(f"Integrity   : {'OK' if rep.ok else 'FAILED'}")
                 print(f"Chunks ({len(rep.chunks)}):")
@@ -586,9 +1245,24 @@ def main(argv: list[str] | None = None) -> int:
                     )
                 print(f"Files ({len(rep.files)}):")
                 for f_item in rep.files:
+                    estimate_mark = "~" if f_item["compressed_size_is_estimate"] else ""
+                    ratio = (
+                        f"{f_item['compression_percent']}%"
+                        if f_item["compression_percent"] is not None
+                        else "n/a"
+                    )
+                    actual_size = f_item["actual_size"]
+                    raw_size = f"{f_item['size']} B"
+                    if actual_size is not None and actual_size != f_item["size"]:
+                        raw_size += f" (actual {actual_size} B)"
+                    hash_text = f"sha256={f_item['sha256'][:12]}..."
+                    if f_item["actual_sha256"] and f_item["actual_sha256"] != f_item["sha256"]:
+                        hash_text += f" actual={f_item['actual_sha256'][:12]}..."
                     print(
-                        f"  - {f_item['path']:<32} {f_item['size']:>7} B "
-                        f"[{f_item['status']}] sha256={f_item['sha256'][:12]}..."
+                        f"  - {f_item['path']:<32} raw={raw_size} "
+                        f"compressed={estimate_mark}{f_item['compressed_size']} B "
+                        f"({ratio}) [{f_item['status']}] "
+                        f"{hash_text}"
                     )
                 if rep.issues:
                     print("Issues:")
@@ -632,32 +1306,51 @@ def main(argv: list[str] | None = None) -> int:
                     key=ns.key,
                     entry_override=ns.entry,
                     extra_args=forwarded,
+                    run_profile=ns.profile,
                 )
             if ns.command == "unpack":
                 out_dir, count = unpack_project(
                     index_file=ns.archive,
                     target_dir=ns.output,
                     key=ns.key,
+                    include_patterns=ns.include,
                 )
                 print(f"[UNPACKED] {count} file(s) extracted to: {out_dir}")
                 return 0
             if ns.command == "info":
                 idx_path, _, manifest = read_manifest(ns.archive, key=ns.key)
+                chunk_header_bytes = len(MAGIC_CHUNK) + 8
+                declared_module_bytes = sum(
+                    int(chunk.get("size", 0)) + chunk_header_bytes
+                    for chunk in manifest.get("chunks", [])
+                )
                 print(f"Archive     : {idx_path}")
                 print(f"Project     : {manifest['project']}")
+                print(f"Version     : {manifest.get('project_version') or '-'}")
+                if manifest.get("note"):
+                    print(f"Note        : {manifest['note']}")
+                print(f"Created     : {_format_created_at(manifest.get('created_at'))}")
                 print(f"Executable  : {'yes' if manifest.get('executable', True) else 'no (data-only)'}")
                 print(f"Entry point : {manifest.get('entry_point') or '-'}")
                 print(f"Modules     : {len(manifest['chunks'])} (.pcat)")
-                print(f"Files       : {len(manifest['files'])} ({manifest['raw_size']} B raw)")
-                for f_item in manifest["files"]:
-                    print(f"  - {f_item['path']} ({f_item['size']} B)")
+                print(f"Files       : {len(manifest['files'])}")
+                print(f"Raw size    : {manifest.get('raw_size', 0)} B")
+                print(f"Compressed  : {manifest.get('compressed_size', 0)} B")
+                print(
+                    f"Bundle size : {idx_path.stat().st_size + declared_module_bytes} B "
+                    "(index + declared modules)"
+                )
                 return 0
             if ns.command == "box":
                 if ns.box_action == "up":
+                    if not ns.yes and not _confirm_project_launch("Start project code in a box"):
+                        return 1
                     rec = box_up(ns.source, key=ns.key, use_venv=ns.venv)
                     print(f"[BOX UP] {rec.box_id} ({rec.name}) PID={rec.pid} entry={rec.entry}")
                     return 0
                 if ns.box_action == "run":
+                    if not ns.yes and not _confirm_project_launch("Run project code in a box"):
+                        return 1
                     forwarded = list(ns.extra_args)
                     if forwarded and forwarded[0] == "--":
                         forwarded = forwarded[1:]
@@ -699,6 +1392,17 @@ def main(argv: list[str] | None = None) -> int:
                 return 1
             if ns.command == "serv":
                 if ns.serv_action == "start":
+                    print(
+                        "[WARNING] The mini-server RPC has no authentication. Keep the default "
+                        "loopback host unless the network is trusted."
+                    )
+                    if ns.unblock:
+                        print(
+                            "[WARNING] --unblock disables pcat confirmations for this server; "
+                            "it does not sandbox the process or restrict filesystem access."
+                        )
+                    elif not ns.yes and not _confirm_project_launch("Start the server and run its project code"):
+                        return 1
                     rec = serv_start(
                         source_path=ns.source,
                         name=ns.name,
@@ -706,6 +1410,7 @@ def main(argv: list[str] | None = None) -> int:
                         port=ns.port,
                         key=ns.key,
                         foreground=ns.fg,
+                        unblock=ns.unblock,
                     )
                     print(f"[SERV STARTED] {rec.serv_id} ({rec.name}) @ {rec.host}:{rec.port} PID={rec.pid}")
                     return 0
@@ -723,6 +1428,8 @@ def main(argv: list[str] | None = None) -> int:
                     if not cmd_str:
                         print("[ERR] Usage: pcat serv exec <id_or_name> <command...>")
                         return 1
+                    if not _confirm_server_action(ns.target, "Execute a command on the server"):
+                        return 1
                     res = serv_exec(ns.target, cmd_str)
                     if res.get("output"):
                         print(res["output"])
@@ -731,6 +1438,8 @@ def main(argv: list[str] | None = None) -> int:
                     cmd_str = " ".join(ns.cmd).strip()
                     if not cmd_str:
                         print("[ERR] Usage: pcat serv bg <id_or_name> <command...>")
+                        return 1
+                    if not _confirm_server_action(ns.target, "Start a background process on the server"):
                         return 1
                     res = serv_bg_start(ns.target, cmd_str)
                     print(json.dumps(res, ensure_ascii=False, indent=2))
@@ -747,11 +1456,29 @@ def main(argv: list[str] | None = None) -> int:
                     res = serv_bg_kill(ns.target, ns.job_id)
                     print(res.get("message", res))
                     return 0 if res.get("ok") else 1
+                if ns.serv_action == "job":
+                    if ns.job_action == "restart":
+                        if not _confirm_server_action(ns.target, "Restart a background process on the server"):
+                            return 1
+                        res = serv_bg_restart(ns.target, ns.job_id)
+                    elif ns.job_action == "del":
+                        res = serv_bg_delete(ns.target, ns.job_id)
+                    else:
+                        print("[ERR] Usage: pcat serv job {restart|del} <server> <job_id>")
+                        return 1
+                    print(res.get("message", res))
+                    return 0 if res.get("ok") else 1
                 if ns.serv_action == "snap":
+                    if ns.snap_action == "restore" and not _confirm_server_action(
+                        ns.target, "Restore a server snapshot"
+                    ):
+                        return 1
                     res = serv_snap(ns.target, ns.snap_action, ns.snap_name)
                     print(json.dumps(res, ensure_ascii=False, indent=2))
                     return 0 if res.get("ok", True) else 1
                 if ns.serv_action == "push":
+                    if not _confirm_server_action(ns.target, "Push a local file to the server"):
+                        return 1
                     res = serv_push_file(ns.target, ns.local_file, ns.dest_rel)
                     print(f"[PUSHED] {res.get('path')} ({res.get('bytes', 0)} B)")
                     return 0
@@ -839,7 +1566,7 @@ def main(argv: list[str] | None = None) -> int:
                         print(f"  {k} = {v}")
                     return 0
 
-            if ns.command in mgr.commands:
+            if mgr is not None and ns.command in mgr.commands:
                 return int(mgr.commands[ns.command].handler(ns))
         except Exception as exc:
             print(f"[ERR] {exc}")

@@ -13,12 +13,13 @@ import threading
 import time
 import traceback
 import uuid
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
 from pcat.box import _is_pid_running, _kill_pid, _prepare_workspace
 from pcat.packer import _safe_child_path
+from pcat.security import reject_root_process
 
 SERV_ROOT = Path.home() / ".pcat" / "servers"
 SERV_STATE_FILE = Path.home() / ".pcat" / "serv_state.json"
@@ -37,6 +38,7 @@ class ServRecord:
     source_path: str
     workspace_dir: str
     log_file: str
+    unblock: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -47,15 +49,17 @@ class BgJob:
     job_id: str
     cmd: str
     started_at: float
-    proc: subprocess.Popen[bytes]
+    proc: subprocess.Popen[bytes] | None = None
     status: str = "running"
     exit_code: int | None = None
+    generation: int = 0
+    pump_thread: threading.Thread | None = field(default=None, repr=False, compare=False)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "job_id": self.job_id,
             "cmd": self.cmd,
-            "pid": self.proc.pid,
+            "pid": self.proc.pid if self.proc else None,
             "status": self.status,
             "exit_code": self.exit_code,
             "elapsed_sec": round(time.time() - self.started_at, 1),
@@ -98,6 +102,7 @@ def _load_serv_state() -> list[ServRecord]:
                         source_path=str(item.get("source_path", "")),
                         workspace_dir=str(item.get("workspace_dir", "")),
                         log_file=str(item.get("log_file", "")),
+                        unblock=bool(item.get("unblock", False)),
                     )
                 )
         return out
@@ -232,27 +237,41 @@ class MiniServerDaemon:
                     pass
 
     def _refresh_jobs(self) -> None:
-        for job in self.jobs.values():
-            if job.status == "running":
-                code = job.proc.poll()
-                if code is not None:
-                    job.status = "exited"
-                    job.exit_code = int(code)
+        with self.state_lock:
+            for job in self.jobs.values():
+                if job.status == "running" and job.proc is not None:
+                    code = job.proc.poll()
+                    if code is not None:
+                        job.status = "exited"
+                        job.exit_code = int(code)
 
     def _start_bg_job(self, cmd_text: str) -> BgJob:
         with self.state_lock:
             self._job_seq += 1
             job_id = f"job_{self._job_seq}"
 
+        job = BgJob(job_id=job_id, cmd=cmd_text, started_at=time.time())
+        with self.state_lock:
+            self.jobs[job_id] = job
+        try:
+            self._launch_bg_job(job)
+        except Exception:
+            with self.state_lock:
+                self.jobs.pop(job_id, None)
+            raise
+        return job
+
+    def _launch_bg_job(self, job: BgJob) -> None:
         is_win = platform.system().lower().startswith("win")
-        exec_args = ["cmd.exe", "/c", cmd_text] if is_win else ["/bin/sh", "-c", cmd_text]
+        exec_args = ["cmd.exe", "/c", job.cmd] if is_win else ["/bin/sh", "-c", job.cmd]
         env = os.environ.copy()
         env["PYTHONUTF8"] = "1"
         env["PYTHONIOENCODING"] = "utf-8"
         env["PCAT_SERV_ID"] = self.serv_id
         env["PCAT_SERV_NAME"] = self.name
-        env["PCAT_JOB_ID"] = job_id
+        env["PCAT_JOB_ID"] = job.job_id
 
+        creationflags = subprocess.CREATE_NEW_PROCESS_GROUP if is_win else 0
         proc = subprocess.Popen(
             exec_args,
             cwd=str(self.workspace_dir),
@@ -261,10 +280,18 @@ class MiniServerDaemon:
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             bufsize=0,
+            creationflags=creationflags,
+            start_new_session=not is_win,
         )
-        job = BgJob(job_id=job_id, cmd=cmd_text, started_at=time.time(), proc=proc)
-        self.jobs[job_id] = job
-        self.append_log(f"BG START [{job_id}] pid={proc.pid}: {cmd_text}")
+
+        with self.state_lock:
+            job.proc = proc
+            job.started_at = time.time()
+            job.status = "running"
+            job.exit_code = None
+            job.generation += 1
+            generation = job.generation
+        self.append_log(f"BG START [{job.job_id}] pid={proc.pid}: {job.cmd}")
 
         def _pump() -> None:
             assert proc.stdout is not None
@@ -273,27 +300,132 @@ class MiniServerDaemon:
                 if not raw:
                     break
                 txt = raw.decode(enc, errors="replace").rstrip("\r\n")
-                self.append_log(f"[{job_id}] {txt}")
+                self.append_log(f"[{job.job_id}] {txt}")
             code = proc.wait()
-            job.status = "exited"
-            job.exit_code = int(code)
-            self.append_log(f"BG EXIT [{job_id}] code={code}")
+            with self.state_lock:
+                is_current = (
+                    self.jobs.get(job.job_id) is job
+                    and job.generation == generation
+                )
+                if is_current:
+                    job.status = "exited"
+                    job.exit_code = int(code)
+            if is_current:
+                self.append_log(f"BG EXIT [{job.job_id}] code={code}")
 
-        threading.Thread(target=_pump, daemon=True).start()
-        return job
+        thread = threading.Thread(target=_pump, daemon=True)
+        with self.state_lock:
+            job.pump_thread = thread
+        thread.start()
+
+    def _stop_bg_process(self, job: BgJob) -> None:
+        proc = job.proc
+        if proc is None or proc.poll() is not None:
+            return
+
+        is_win = platform.system().lower().startswith("win")
+        is_own_process_group = False
+        if is_win:
+            _kill_pid(proc.pid)
+        else:
+            try:
+                is_own_process_group = os.getpgid(proc.pid) == proc.pid
+            except OSError:
+                is_own_process_group = False
+            if is_own_process_group:
+                _kill_pid(proc.pid)
+            else:
+                try:
+                    proc.terminate()
+                except ProcessLookupError:
+                    pass
+
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            if not is_win and is_own_process_group:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            else:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+            proc.wait(timeout=5)
+
+        if proc.poll() is None:
+            raise RuntimeError(f"Could not stop background job '{job.job_id}'")
+        if job.pump_thread is not None:
+            job.pump_thread.join(timeout=1)
 
     def _kill_bg_job(self, job_id: str) -> tuple[bool, str]:
         self._refresh_jobs()
-        job = self.jobs.get(job_id)
-        if not job:
-            return False, f"Unknown job '{job_id}'"
-        if job.status != "running":
-            return True, f"Job '{job_id}' already {job.status} (code={job.exit_code})"
-        _kill_pid(job.proc.pid)
-        job.status = "killed"
-        job.exit_code = job.proc.poll()
+        with self.state_lock:
+            job = self.jobs.get(job_id)
+            if not job:
+                return False, f"Unknown job '{job_id}'"
+            if job.status != "running":
+                return True, f"Job '{job_id}' already {job.status} (code={job.exit_code})"
+            job.generation += 1
+            job.status = "killed"
+        try:
+            self._stop_bg_process(job)
+        except Exception as exc:
+            with self.state_lock:
+                job.status = "running" if job.proc and job.proc.poll() is None else "failed"
+            return False, f"Could not stop '{job_id}': {exc}"
+        with self.state_lock:
+            job.exit_code = job.proc.poll() if job.proc else None
         self.append_log(f"BG KILLED [{job_id}]")
         return True, f"Killed {job_id}"
+
+    def _restart_bg_job(self, job_id: str) -> tuple[bool, str, dict[str, Any] | None]:
+        self._refresh_jobs()
+        with self.state_lock:
+            job = self.jobs.get(job_id)
+            if job is None:
+                return False, f"Unknown job '{job_id}'", None
+            job.generation += 1
+            job.status = "restarting"
+
+        try:
+            self._stop_bg_process(job)
+        except Exception as exc:
+            with self.state_lock:
+                job.status = "running" if job.proc and job.proc.poll() is None else "failed"
+            return False, f"Could not stop '{job_id}' for restart: {exc}", job.to_dict()
+        try:
+            self._launch_bg_job(job)
+        except Exception as exc:
+            with self.state_lock:
+                job.status = "failed"
+            self.append_log(f"BG RESTART FAILED [{job_id}]: {exc}")
+            return False, f"Could not restart '{job_id}': {exc}", job.to_dict()
+
+        self.append_log(f"BG RESTARTED [{job_id}]")
+        return True, f"Restarted {job_id}", job.to_dict()
+
+    def _delete_bg_job(self, job_id: str) -> tuple[bool, str]:
+        self._refresh_jobs()
+        with self.state_lock:
+            job = self.jobs.get(job_id)
+            if job is None:
+                return False, f"Unknown job '{job_id}'"
+            job.generation += 1
+            job.status = "deleting"
+
+        try:
+            self._stop_bg_process(job)
+        except Exception as exc:
+            with self.state_lock:
+                job.status = "running" if job.proc and job.proc.poll() is None else "failed"
+            return False, f"Could not stop '{job_id}' before deletion: {exc}"
+        with self.state_lock:
+            self.jobs.pop(job_id, None)
+        self.append_log(f"BG DELETED [{job_id}]")
+        return True, f"Deleted {job_id}"
 
     def _snap_create(self, snap_name: str) -> str:
         clean = "".join(ch if (ch.isalnum() or ch in ("_", "-")) else "_" for ch in snap_name.strip()) or time.strftime("snap_%H%M%S")
@@ -461,6 +593,14 @@ class MiniServerDaemon:
                             jid = str(req.get("job_id", "")).strip()
                             ok_k, msg_k = self._kill_bg_job(jid)
                             resp = {"ok": ok_k, "message": msg_k}
+                        elif op == "bg_restart":
+                            jid = str(req.get("job_id", "")).strip()
+                            ok_r, msg_r, restarted_job = self._restart_bg_job(jid)
+                            resp = {"ok": ok_r, "message": msg_r, "job": restarted_job}
+                        elif op == "bg_delete":
+                            jid = str(req.get("job_id", "")).strip()
+                            ok_d, msg_d = self._delete_bg_job(jid)
+                            resp = {"ok": ok_d, "message": msg_d}
                         elif op == "snap_create":
                             sname = self._snap_create(str(req.get("name", "")))
                             resp = {"ok": True, "snapshot": sname}
@@ -569,7 +709,10 @@ class MiniServerDaemon:
             self.stop_event.set()
             for job in self.jobs.values():
                 if job.status == "running":
-                    _kill_pid(job.proc.pid)
+                    try:
+                        self._stop_bg_process(job)
+                    except Exception as exc:
+                        self.append_log(f"Could not stop background job '{job.job_id}': {exc}")
             if self.child_proc and self.child_proc.poll() is None:
                 try:
                     self.child_proc.terminate()
@@ -597,6 +740,7 @@ def _run_daemon_entry() -> int:
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
     log_file = Path(meta["log_file"])
     try:
+        reject_root_process("run a server")
         daemon = MiniServerDaemon(
             serv_id=meta["serv_id"],
             name=meta["name"],
@@ -622,7 +766,9 @@ def serv_start(
     port: int = 0,
     key: str | None = None,
     foreground: bool = False,
+    unblock: bool = False,
 ) -> ServRecord:
+    reject_root_process("start a server")
     serv_id = uuid.uuid4().hex[:10]
     serv_dir = (SERV_ROOT / serv_id).resolve()
     workspace_dir = (serv_dir / "workspace").resolve()
@@ -673,6 +819,7 @@ def serv_start(
             source_path=src_str,
             workspace_dir=str(workspace_dir),
             log_file=str(log_file),
+            unblock=unblock,
         )
         records = _refresh_serv_statuses(_load_serv_state())
         records.append(rec)
@@ -753,6 +900,7 @@ def serv_start(
         source_path=src_str,
         workspace_dir=str(workspace_dir),
         log_file=str(log_file),
+        unblock=unblock,
     )
     records = _refresh_serv_statuses(_load_serv_state())
     records.append(rec)
@@ -795,6 +943,22 @@ def serv_bg_kill(identifier: str, job_id: str) -> dict[str, Any]:
     if rec.status != "running":
         raise RuntimeError(f"Server '{rec.serv_id}' ({rec.name}) is not running.")
     return _send_rpc(rec.host, rec.port, {"op": "bg_kill", "job_id": job_id}, timeout=10.0)
+
+
+def serv_bg_restart(identifier: str, job_id: str) -> dict[str, Any]:
+    records = _refresh_serv_statuses(_load_serv_state())
+    rec = _find_serv(records, identifier)
+    if rec.status != "running":
+        raise RuntimeError(f"Server '{rec.serv_id}' ({rec.name}) is not running.")
+    return _send_rpc(rec.host, rec.port, {"op": "bg_restart", "job_id": job_id}, timeout=15.0)
+
+
+def serv_bg_delete(identifier: str, job_id: str) -> dict[str, Any]:
+    records = _refresh_serv_statuses(_load_serv_state())
+    rec = _find_serv(records, identifier)
+    if rec.status != "running":
+        raise RuntimeError(f"Server '{rec.serv_id}' ({rec.name}) is not running.")
+    return _send_rpc(rec.host, rec.port, {"op": "bg_delete", "job_id": job_id}, timeout=15.0)
 
 
 def serv_snap(identifier: str, action: str, name: str = "") -> Any:
@@ -996,9 +1160,16 @@ def serv_connect_cli(identifier: str) -> int:
     if rec.status != "running":
         raise RuntimeError(f"Server '{rec.serv_id}' ({rec.name}) is not running.")
 
+    if not rec.unblock:
+        if not _confirm_serv_action(
+            "Connect to this server? Commands entered in the session can run project code."
+        ):
+            return 1
+
     print(
         f"[SERV CONNECTED] {rec.name} ({rec.serv_id}) @ {rec.host}:{rec.port}\n"
         "Commands: :status, :logs [n], :follow, :bg <cmd>, :jobs, :kill <job_id>,\n"
+        "          :restart <job_id>, :del <job_id>,\n"
         "          :snap create|list|restore <name>, :push <local> [remote], :pull <remote> [local],\n"
         "          :shutdown, :quit (or any shell command)"
     )
@@ -1027,6 +1198,8 @@ def serv_connect_cli(identifier: str) -> int:
             serv_follow(rec.serv_id, tail=15)
             continue
         if line.startswith(":bg "):
+            if not _confirm_serv_record_action(rec, "Start a background process"):
+                continue
             bg_cmd = line[4:].strip()
             r = _send_rpc(rec.host, rec.port, {"op": "bg_start", "cmd": bg_cmd})
             print(r)
@@ -1040,6 +1213,16 @@ def serv_connect_cli(identifier: str) -> int:
             jid = line[6:].strip()
             print(_send_rpc(rec.host, rec.port, {"op": "bg_kill", "job_id": jid}))
             continue
+        if line.startswith(":restart "):
+            if not _confirm_serv_record_action(rec, "Restart a background process"):
+                continue
+            jid = line[9:].strip()
+            print(_send_rpc(rec.host, rec.port, {"op": "bg_restart", "job_id": jid}, timeout=15.0))
+            continue
+        if line.startswith(":del "):
+            jid = line[5:].strip()
+            print(_send_rpc(rec.host, rec.port, {"op": "bg_delete", "job_id": jid}, timeout=15.0))
+            continue
         if line.startswith(":snap"):
             sp = line.split()
             act = sp[1] if len(sp) > 1 else "list"
@@ -1047,11 +1230,15 @@ def serv_connect_cli(identifier: str) -> int:
             if act == "create":
                 print(_send_rpc(rec.host, rec.port, {"op": "snap_create", "name": sname}, timeout=30.0))
             elif act == "restore":
+                if not _confirm_serv_record_action(rec, "Restore a server snapshot"):
+                    continue
                 print(_send_rpc(rec.host, rec.port, {"op": "snap_restore", "name": sname}, timeout=30.0))
             else:
                 print(_send_rpc(rec.host, rec.port, {"op": "snap_list"}))
             continue
         if line.startswith(":push "):
+            if not _confirm_serv_record_action(rec, "Push a local file to the server"):
+                continue
             sp = line[6:].strip().split()
             if sp:
                 serv_push_file(rec.serv_id, sp[0], sp[1] if len(sp) > 1 else None)
@@ -1062,12 +1249,32 @@ def serv_connect_cli(identifier: str) -> int:
                 serv_pull_file(rec.serv_id, sp[0], sp[1] if len(sp) > 1 else None)
             continue
         if line == ":shutdown":
+            if not _confirm_serv_record_action(rec, "Shut down the server"):
+                continue
             print(_send_rpc(rec.host, rec.port, {"op": "shutdown"}))
             return 0
+        if not _confirm_serv_record_action(rec, "Execute a command on the server"):
+            continue
         res = _send_rpc(rec.host, rec.port, {"op": "exec", "cmd": line}, timeout=125.0)
         if res.get("output"):
             print(res["output"])
         print(f"[exit={res.get('exit_code', -1)}]")
+
+
+def _confirm_serv_action(action: str) -> bool:
+    print(
+        "[WARNING] pcat does not sandbox server processes or restrict filesystem access. "
+        "Project code and server commands run with this user's permissions."
+    )
+    try:
+        answer = input(f"{action} [y/N] ").strip().lower()
+    except EOFError:
+        return False
+    return answer in ("y", "yes")
+
+
+def _confirm_serv_record_action(rec: ServRecord, action: str) -> bool:
+    return rec.unblock or _confirm_serv_action(action)
 
 
 if __name__ == "__main__":

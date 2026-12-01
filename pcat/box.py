@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from pcat.packer import _safe_child_path, unpack_project
+from pcat.security import reject_root_process
 
 BOXES_ROOT = Path.home() / ".pcat" / "boxes"
 BOXES_STATE_FILE = Path.home() / ".pcat" / "boxes.json"
@@ -293,6 +294,7 @@ def box_up(
     key: str | None = None,
     use_venv: bool = False,
 ) -> BoxRecord:
+    reject_root_process("start project code")
     box_id = uuid.uuid4().hex[:10]
     box_dir = (BOXES_ROOT / box_id).resolve()
     workspace_dir = (box_dir / "workspace").resolve()
@@ -357,6 +359,7 @@ def box_run_foreground(
     keep_workspace: bool = False,
     extra_args: list[str] | None = None,
 ) -> int:
+    reject_root_process("run project code")
     box_id = uuid.uuid4().hex[:10]
     tmp_ctx = tempfile.TemporaryDirectory(prefix=f"pcat_box_{box_id}_")
     try:

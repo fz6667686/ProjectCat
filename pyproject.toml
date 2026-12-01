@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "projectcats-cli"
-version = "1.1.1"
-description = "ProjectCats CLI with .pcat packaging, isolated boxes, plugins, and multitasking terminal."
+version = "1.2.0"
+description = "ProjectCats CLI with archive packaging, auditing, signatures, and project workspaces."
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [

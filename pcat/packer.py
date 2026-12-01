@@ -1,16 +1,20 @@
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import json
 import os
+import shutil
 import struct
 import subprocess
 import sys
 import tempfile
 import time
+import uuid
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from pcat.config import load_config
 
@@ -36,6 +40,38 @@ DEFAULT_IGNORE_DIRS = {
 }
 
 DEFAULT_IGNORE_EXTS = {".pyc", ".pyo", ".pyd"}
+PACK_CACHE_ROOT = Path.home() / ".pcat" / "pack-cache"
+DEFAULT_ENTRY_BASES = ("main", "app", "run", "cli", "server")
+DEFAULT_ENTRY_EXTS = (
+    ".py",
+    ".pyw",
+    ".pyz",
+    ".exe",
+    ".com",
+    ".sh",
+    ".bash",
+    ".ps1",
+    ".bat",
+    ".cmd",
+    ".js",
+    ".mjs",
+    ".cjs",
+    ".jar",
+    ".rb",
+    ".pl",
+    ".php",
+    ".dll",
+    "",
+)
+
+
+def _find_default_entry(packed_rel_paths: set[str]) -> str | None:
+    for base in DEFAULT_ENTRY_BASES:
+        for extension in DEFAULT_ENTRY_EXTS:
+            candidate = f"{base}{extension}"
+            if candidate in packed_rel_paths:
+                return candidate
+    return None
 
 
 @dataclass
@@ -47,6 +83,133 @@ class PackResult:
     packed_bytes: int
     executable: bool
     entry_point: str | None
+
+
+@dataclass
+class PackPreview:
+    project: str
+    files: list[tuple[str, int]]
+    raw_bytes: int
+    compressed_bytes: int
+    chunk_count: int
+    estimated_packed_bytes: int
+    executable: bool
+    entry_point: str | None
+
+
+def _read_pack_file(item: tuple[str, Path]) -> tuple[str, bytes, str]:
+    relative, path = item
+    data = path.read_bytes()
+    return relative, data, hashlib.sha256(data).hexdigest()
+
+
+def _read_pack_files(
+    files: list[tuple[str, Path]],
+    workers: int | None,
+) -> list[tuple[str, bytes, str]]:
+    if workers is not None and workers < 1:
+        raise ValueError("--workers must be a positive integer")
+    worker_count = workers or min(32, os.cpu_count() or 1)
+    if worker_count == 1 or len(files) < 2:
+        return [_read_pack_file(item) for item in files]
+    with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="pcat-pack") as executor:
+        return list(executor.map(_read_pack_file, files))
+
+
+def _cached_compression(data: bytes, checksum: str, write_cache: bool) -> bytes:
+    cache_path = PACK_CACHE_ROOT / checksum[:2] / f"{checksum}.z"
+    if cache_path.is_file():
+        try:
+            cached = cache_path.read_bytes()
+            if hashlib.sha256(zlib.decompress(cached)).hexdigest() == checksum:
+                return cached
+        except (OSError, zlib.error):
+            if write_cache:
+                cache_path.unlink(missing_ok=True)
+
+    compressed = zlib.compress(data, level=9)
+    if write_cache:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        temp_path = cache_path.with_name(f".{cache_path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+        temp_path.write_bytes(compressed)
+        temp_path.replace(cache_path)
+    return compressed
+
+
+def _compress_file_item(
+    item: tuple[str, bytes, str],
+    write_cache: bool,
+) -> tuple[str, bytes, str, bytes]:
+    relative, data, checksum = item
+    return relative, data, checksum, _cached_compression(data, checksum, write_cache)
+
+
+def _compress_files(
+    items: list[tuple[str, bytes, str]],
+    workers: int | None,
+    write_cache: bool,
+) -> list[tuple[str, bytes, str, bytes]]:
+    if workers is not None and workers < 1:
+        raise ValueError("--workers must be a positive integer")
+    worker_count = workers or min(32, os.cpu_count() or 1)
+    if worker_count == 1 or len(items) < 2:
+        return [_compress_file_item(item, write_cache) for item in items]
+    with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="pcat-compress") as executor:
+        return list(executor.map(lambda item: _compress_file_item(item, write_cache), items))
+
+
+def iter_file_payloads(
+    compressed_payload: bytes,
+    manifest: dict,
+) -> list[tuple[dict, bytes]]:
+    files = manifest.get("files", [])
+    if manifest.get("payload_format") == "per-file-zlib-v1":
+        results: list[tuple[dict, bytes]] = []
+        for item in files:
+            offset = int(item["compressed_offset"])
+            size = int(item["compressed_size"])
+            if offset < 0 or size < 0 or offset + size > len(compressed_payload):
+                raise ValueError(f"Invalid compressed payload range for: {item.get('path', '')}")
+            results.append((item, zlib.decompress(compressed_payload[offset : offset + size])))
+        return results
+
+    raw_payload = zlib.decompress(compressed_payload)
+    results = []
+    for item in files:
+        offset = int(item["offset"])
+        size = int(item["size"])
+        if offset < 0 or size < 0 or offset + size > len(raw_payload):
+            raise ValueError(f"Invalid payload range for: {item.get('path', '')}")
+        results.append((item, raw_payload[offset : offset + size]))
+    return results
+
+
+def _read_project_config(source: Path) -> dict[str, object]:
+    config_path = source / "pcat.json" if source.is_dir() else None
+    if config_path is None or not config_path.is_file():
+        return {}
+    try:
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Cannot read project config {config_path}: {exc}") from exc
+    if not isinstance(config, dict):
+        raise ValueError(f"Project config must be a JSON object: {config_path}")
+
+    raw_profiles = config.get("run_profiles", {})
+    if not isinstance(raw_profiles, dict):
+        raise ValueError("'run_profiles' in pcat.json must be an object")
+    run_profiles: dict[str, dict[str, object]] = {}
+    for name, spec in raw_profiles.items():
+        if not isinstance(name, str) or not name.strip() or not isinstance(spec, dict):
+            raise ValueError("Each run profile must have a non-empty name and object value")
+        entry = spec.get("entry")
+        extra_args = spec.get("args", [])
+        if entry is not None and not isinstance(entry, str):
+            raise ValueError(f"Entry for run profile '{name}' must be a string")
+        if not isinstance(extra_args, list) or not all(isinstance(arg, str) for arg in extra_args):
+            raise ValueError(f"Args for run profile '{name}' must be a list of strings")
+        run_profiles[name] = {"entry": entry, "args": extra_args}
+    return {"run_profiles": run_profiles} if run_profiles else {}
 
 
 def _derive_keystream(key: str, salt: bytes, chunk_index: int, length: int) -> bytes:
@@ -69,7 +232,47 @@ def _xor_transform(data: bytes, key: str, salt: bytes, chunk_index: int) -> byte
     return bytes(a ^ b for a, b in zip(data, ks))
 
 
-def _collect_files(source_dir: Path) -> list[tuple[str, Path]]:
+def _glob_matches(path_parts: list[str], pattern_parts: list[str]) -> bool:
+    if not pattern_parts:
+        return not path_parts
+    pattern = pattern_parts[0]
+    if pattern == "**":
+        return _glob_matches(path_parts, pattern_parts[1:]) or (
+            bool(path_parts) and _glob_matches(path_parts[1:], pattern_parts)
+        )
+    return bool(path_parts) and fnmatch.fnmatchcase(path_parts[0], pattern) and _glob_matches(
+        path_parts[1:], pattern_parts[1:]
+    )
+
+
+def _is_excluded(rel_path: str, patterns: list[str] | tuple[str, ...]) -> bool:
+    parts = rel_path.replace("\\", "/").split("/")
+    prefixes = [parts[:index] for index in range(1, len(parts) + 1)]
+    for raw_pattern in patterns:
+        pattern = raw_pattern.strip().replace("\\", "/")
+        while pattern.startswith("./"):
+            pattern = pattern[2:]
+        pattern = pattern.rstrip("/")
+        if not pattern:
+            raise ValueError("Exclude patterns cannot be empty")
+        if pattern.startswith("/") or PureWindowsPath(pattern).drive:
+            raise ValueError("Exclude patterns must be relative to the project root")
+        if "/" not in pattern and any(
+            fnmatch.fnmatchcase(part, pattern) for part in parts
+        ):
+            return True
+        pattern_parts = pattern.split("/")
+        if any(
+            _glob_matches(prefix, pattern_parts) for prefix in prefixes
+        ):
+            return True
+    return False
+
+
+def _collect_files(
+    source_dir: Path,
+    exclude_patterns: list[str] | tuple[str, ...] = (),
+) -> list[tuple[str, Path]]:
     collected: list[tuple[str, Path]] = []
     for root, dirs, files in os.walk(source_dir):
         dirs[:] = [d for d in dirs if d not in DEFAULT_IGNORE_DIRS and not d.endswith(".egg-info")]
@@ -82,12 +285,17 @@ def _collect_files(source_dir: Path) -> list[tuple[str, Path]]:
             if full_path.suffix.lower() == ".pcat":
                 continue
             rel_path = full_path.relative_to(source_dir).as_posix()
+            if _is_excluded(rel_path, exclude_patterns):
+                continue
             collected.append((rel_path, full_path))
     return collected
 
 
 def _normalize_rel_path(raw_path: str) -> str:
-    return raw_path.strip().replace("\\", "/").lstrip("./")
+    normalized = raw_path.strip().replace("\\", "/")
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    return normalized
 
 
 def _safe_child_path(root: Path, rel_path: str) -> Path:
@@ -101,27 +309,25 @@ def _safe_child_path(root: Path, rel_path: str) -> Path:
     return dest
 
 
-def pack_project(
+def _prepare_pack(
     source_path: str | Path,
-    output_base: str | Path | None = None,
-    key: str | None = None,
-    chunk_size_kb: int | None = None,
-    entry_point: str | None = None,
-    executable: bool = True,
-) -> PackResult:
-    cfg = load_config()
-    eff_key = cfg.default_key if key is None else key
-    eff_chunk_kb = cfg.chunk_kb if chunk_size_kb is None else chunk_size_kb
-
+    entry_point: str | None,
+    executable: bool | None,
+    exclude_patterns: list[str] | tuple[str, ...],
+) -> tuple[Path, list[tuple[str, Path]], str, bool, str | None]:
     src = Path(source_path).resolve()
     if not src.exists():
         raise FileNotFoundError(f"Source path not found: {src}")
 
     if src.is_file():
-        files = [(src.name, src)]
+        files = (
+            []
+            if _is_excluded(src.name, exclude_patterns)
+            else [(src.name, src)]
+        )
         default_name = src.stem
     else:
-        files = _collect_files(src)
+        files = _collect_files(src, exclude_patterns)
         default_name = src.name
 
     if not files:
@@ -129,6 +335,13 @@ def pack_project(
 
     packed_rel_paths = {rel for rel, _ in files}
     norm_entry: str | None = None
+
+    if executable is None:
+        if entry_point or src.is_file():
+            executable = True
+        else:
+            norm_entry = _find_default_entry(packed_rel_paths)
+            executable = norm_entry is not None
 
     if executable:
         if entry_point:
@@ -138,16 +351,169 @@ def pack_project(
         elif src.is_file():
             norm_entry = src.name
         else:
-            for candidate in ("main.py", "app.py", "run.py", "cli.py", "server.py"):
-                if candidate in packed_rel_paths:
-                    norm_entry = candidate
-                    break
+            norm_entry = _find_default_entry(packed_rel_paths)
             if norm_entry is None:
                 raise ValueError(
-                    "Executable project requires --entry <file.py> (no main.py/app.py/run.py/cli.py/server.py found)"
+                    "Executable project requires --entry <file> "
+                    "(no recognized main/app/run/cli/server entry point found)"
                 )
     else:
         norm_entry = _normalize_rel_path(entry_point) if entry_point else None
+
+    return src, files, default_name, bool(executable), norm_entry
+
+
+def preview_pack(
+    source_path: str | Path,
+    output_base: str | Path | None = None,
+    chunk_size_kb: int | None = None,
+    entry_point: str | None = None,
+    executable: bool | None = None,
+    exclude_patterns: list[str] | None = None,
+    workers: int | None = None,
+    project_version: str | None = None,
+    note: str | None = None,
+    incremental: bool = False,
+) -> PackPreview:
+    cfg = load_config()
+    effective_chunk_kb = cfg.chunk_kb if chunk_size_kb is None else chunk_size_kb
+    _, files, project, is_executable, norm_entry = _prepare_pack(
+        source_path,
+        entry_point,
+        executable,
+        exclude_patterns or [],
+    )
+    project_metadata = _read_project_config(Path(source_path).resolve())
+
+    raw_bytes = 0
+    file_list: list[tuple[str, int]] = []
+    manifest_files: list[dict[str, object]] = []
+    read_items = _read_pack_files(files, workers)
+    if incremental:
+        compressed_items = _compress_files(read_items, workers, write_cache=False)
+        compressed_parts: list[bytes] = []
+        raw_offset = 0
+        compressed_offset = 0
+        for rel_path, file_bytes, checksum, compressed_file in compressed_items:
+            raw_bytes += len(file_bytes)
+            file_list.append((rel_path, len(file_bytes)))
+            manifest_files.append(
+                {
+                    "path": rel_path,
+                    "offset": raw_offset,
+                    "size": len(file_bytes),
+                    "sha256": checksum,
+                    "compressed_offset": compressed_offset,
+                    "compressed_size": len(compressed_file),
+                }
+            )
+            raw_offset += len(file_bytes)
+            compressed_offset += len(compressed_file)
+            compressed_parts.append(compressed_file)
+        compressed_bytes = compressed_offset
+    else:
+        compressor = zlib.compressobj(level=9)
+        compressed_bytes = 0
+        offset = 0
+        for rel_path, file_bytes, checksum in read_items:
+            raw_bytes += len(file_bytes)
+            compressed_bytes += len(compressor.compress(file_bytes))
+            file_list.append((rel_path, len(file_bytes)))
+            manifest_files.append(
+                {
+                    "path": rel_path,
+                    "offset": offset,
+                    "size": len(file_bytes),
+                    "sha256": checksum,
+                }
+            )
+            offset += len(file_bytes)
+        compressed_bytes += len(compressor.flush())
+
+    if effective_chunk_kb <= 0:
+        chunk_count = 1
+        chunk_bytes = max(1, compressed_bytes)
+    else:
+        chunk_bytes = max(1, effective_chunk_kb) * 1024
+        chunk_count = max(1, (compressed_bytes + chunk_bytes - 1) // chunk_bytes)
+
+    output_path = Path(output_base).resolve() if output_base is not None else None
+    base_name = (
+        output_path.stem
+        if output_path is not None and output_path.suffix.lower() == ".pcat"
+        else project
+    )
+    chunk_manifest = []
+    for chunk_index in range(chunk_count):
+        size = min(chunk_bytes, max(0, compressed_bytes - chunk_index * chunk_bytes))
+        chunk_manifest.append(
+            {
+                "index": chunk_index,
+                "file": f"{base_name}_{chunk_index:03d}.pcat",
+                "size": size,
+                "sha256": hashlib.sha256(f"chunk:{chunk_index}:{size}".encode()).hexdigest(),
+            }
+        )
+    manifest = {
+        "version": 2,
+        "project": project,
+        "executable": is_executable,
+        "entry_point": norm_entry,
+        "created_at": int(time.time()),
+        "raw_size": raw_bytes,
+        "compressed_size": compressed_bytes,
+        "chunks": chunk_manifest,
+        "files": manifest_files,
+        **project_metadata,
+    }
+    if incremental:
+        manifest["payload_format"] = "per-file-zlib-v1"
+    if project_version is not None:
+        manifest["project_version"] = project_version
+    if note is not None:
+        manifest["note"] = note
+    manifest_bytes = json.dumps(manifest, ensure_ascii=False).encode("utf-8")
+    estimated_index_bytes = len(MAGIC_INDEX) + 16 + 4 + len(
+        zlib.compress(manifest_bytes, level=9)
+    )
+    estimated_module_bytes = compressed_bytes + chunk_count * (len(MAGIC_CHUNK) + 8)
+
+    return PackPreview(
+        project=project,
+        files=file_list,
+        raw_bytes=raw_bytes,
+        compressed_bytes=compressed_bytes,
+        chunk_count=chunk_count,
+        estimated_packed_bytes=estimated_index_bytes + estimated_module_bytes,
+        executable=is_executable,
+        entry_point=norm_entry,
+    )
+
+
+def pack_project(
+    source_path: str | Path,
+    output_base: str | Path | None = None,
+    key: str | None = None,
+    chunk_size_kb: int | None = None,
+    entry_point: str | None = None,
+    executable: bool | None = None,
+    exclude_patterns: list[str] | None = None,
+    workers: int | None = None,
+    project_version: str | None = None,
+    note: str | None = None,
+    incremental: bool = False,
+) -> PackResult:
+    cfg = load_config()
+    eff_key = cfg.default_key if key is None else key
+    eff_chunk_kb = cfg.chunk_kb if chunk_size_kb is None else chunk_size_kb
+
+    src, files, default_name, executable, norm_entry = _prepare_pack(
+        source_path,
+        entry_point,
+        executable,
+        exclude_patterns or [],
+    )
+    project_metadata = _read_project_config(src)
 
     if output_base is None:
         out_dir = Path.cwd() / "dist_pcat"
@@ -166,24 +532,48 @@ def pack_project(
     payload_buf = bytearray()
     manifest_entries: list[dict] = []
     total_raw = 0
+    read_items = _read_pack_files(files, workers)
+    if incremental:
+        compressed_offset = 0
+        raw_offset = 0
+        for rel_path, raw, sha256, compressed_file in _compress_files(
+            read_items,
+            workers,
+            write_cache=True,
+        ):
+            size = len(raw)
+            payload_buf.extend(compressed_file)
+            total_raw += size
+            manifest_entries.append(
+                {
+                    "path": rel_path,
+                    "offset": raw_offset,
+                    "size": size,
+                    "sha256": sha256,
+                    "compressed_offset": compressed_offset,
+                    "compressed_size": len(compressed_file),
+                }
+            )
+            compressed_offset += len(compressed_file)
+            raw_offset += size
+        compressed = bytes(payload_buf)
+    else:
+        for rel_path, raw, sha256 in read_items:
+            offset = len(payload_buf)
+            size = len(raw)
+            payload_buf.extend(raw)
+            total_raw += size
+            manifest_entries.append(
+                {
+                    "path": rel_path,
+                    "offset": offset,
+                    "size": size,
+                    "sha256": sha256,
+                }
+            )
 
-    for rel_path, full_path in files:
-        raw = full_path.read_bytes()
-        sha256 = hashlib.sha256(raw).hexdigest()
-        offset = len(payload_buf)
-        size = len(raw)
-        payload_buf.extend(raw)
-        total_raw += size
-        manifest_entries.append(
-            {
-                "path": rel_path,
-                "offset": offset,
-                "size": size,
-                "sha256": sha256,
-            }
-        )
-
-    compressed = zlib.compress(bytes(payload_buf), level=9)
+    if not incremental:
+        compressed = zlib.compress(bytes(payload_buf), level=9)
     salt = os.urandom(16)
 
     if eff_chunk_kb <= 0:
@@ -228,7 +618,14 @@ def pack_project(
         "compressed_size": len(compressed),
         "chunks": chunk_meta,
         "files": manifest_entries,
+        **project_metadata,
     }
+    if incremental:
+        index_payload["payload_format"] = "per-file-zlib-v1"
+    if project_version is not None:
+        index_payload["project_version"] = project_version
+    if note is not None:
+        index_payload["note"] = note
     raw_manifest = json.dumps(index_payload, ensure_ascii=False).encode("utf-8")
     comp_manifest = zlib.compress(raw_manifest, level=9)
     obf_manifest = _xor_transform(comp_manifest, key=eff_key, salt=salt, chunk_index=0xFFFFFFFF)
@@ -250,8 +647,7 @@ def pack_project(
 
 
 def read_manifest(index_file: str | Path, key: str | None = None) -> tuple[Path, bytes, dict]:
-    cfg = load_config()
-    eff_key = cfg.default_key if key is None else key
+    eff_key = load_config().default_key if key is None else key
 
     idx_path = Path(index_file).resolve()
     if not idx_path.is_file():
@@ -282,6 +678,7 @@ def unpack_project(
     index_file: str | Path,
     target_dir: str | Path | None = None,
     key: str | None = None,
+    include_patterns: list[str] | None = None,
 ) -> tuple[Path, int]:
     cfg = load_config()
     eff_key = cfg.default_key if key is None else key
@@ -310,7 +707,7 @@ def unpack_project(
         plain_slice = _xor_transform(obf_data, key=eff_key, salt=salt, chunk_index=chunk_idx)
         compressed_buf.extend(plain_slice)
 
-    raw_payload = zlib.decompress(bytes(compressed_buf))
+    payload_items = iter_file_payloads(bytes(compressed_buf), manifest)
 
     out_root = (
         Path(target_dir).resolve()
@@ -319,20 +716,22 @@ def unpack_project(
     )
     out_root.mkdir(parents=True, exist_ok=True)
 
-    for f_meta in manifest["files"]:
+    selected_count = 0
+    for f_meta, file_bytes in payload_items:
         rel_path = str(f_meta["path"])
-        offset = int(f_meta["offset"])
+        dest_file = _safe_child_path(out_root, rel_path)
         size = int(f_meta["size"])
-        file_bytes = raw_payload[offset : offset + size]
 
         if len(file_bytes) != size or hashlib.sha256(file_bytes).hexdigest() != f_meta["sha256"]:
             raise ValueError(f"Integrity check failed for file: {rel_path}")
 
-        dest_file = _safe_child_path(out_root, rel_path)
+        if include_patterns and not _is_excluded(rel_path, include_patterns):
+            continue
         dest_file.parent.mkdir(parents=True, exist_ok=True)
         dest_file.write_bytes(file_bytes)
+        selected_count += 1
 
-    return out_root, len(manifest["files"])
+    return out_root, selected_count
 
 
 def run_project(
@@ -340,6 +739,7 @@ def run_project(
     key: str | None = None,
     entry_override: str | None = None,
     extra_args: list[str] | None = None,
+    run_profile: str | None = None,
 ) -> int:
     cfg = load_config()
     eff_key = cfg.default_key if key is None else key
@@ -350,7 +750,32 @@ def run_project(
             "This .pcat archive is marked as data-only (not executable). Use 'pcat unpack' instead."
         )
 
-    target_entry = _normalize_rel_path(entry_override) if entry_override else manifest.get("entry_point")
+    profile_args: list[str] = []
+    profile_entry: str | None = None
+    if run_profile is not None:
+        profiles = manifest.get("run_profiles", {})
+        profile = profiles.get(run_profile) if isinstance(profiles, dict) else None
+        if not isinstance(profile, dict):
+            available = ", ".join(sorted(profiles)) if isinstance(profiles, dict) else ""
+            raise KeyError(f"Unknown run profile '{run_profile}'. Available: {available}")
+        candidate_entry = profile.get("entry")
+        candidate_args = profile.get("args", [])
+        if candidate_entry is not None and not isinstance(candidate_entry, str):
+            raise ValueError(f"Invalid entry in run profile '{run_profile}'")
+        if not isinstance(candidate_args, list) or not all(
+            isinstance(arg, str) for arg in candidate_args
+        ):
+            raise ValueError(f"Invalid args in run profile '{run_profile}'")
+        profile_entry = candidate_entry
+        profile_args = candidate_args
+
+    target_entry = (
+        _normalize_rel_path(entry_override)
+        if entry_override
+        else _normalize_rel_path(profile_entry)
+        if profile_entry
+        else manifest.get("entry_point")
+    )
     if not target_entry:
         raise ValueError("No entry point defined in .pcat archive")
 
@@ -362,11 +787,72 @@ def run_project(
         if not script_path.is_file():
             raise FileNotFoundError(f"Entry point file not found in archive: {target_entry}")
 
-        python_exe = sys.executable or "python"
         env = os.environ.copy()
         env["PYTHONUTF8"] = "1"
         env["PYTHONIOENCODING"] = "utf-8"
 
-        cmd = [python_exe, str(script_path), *(extra_args or [])]
+        cmd = _entry_command(script_path, [*profile_args, *(extra_args or [])])
         proc = subprocess.run(cmd, cwd=str(tmp_root), env=env)
         return proc.returncode
+
+
+def _entry_command(entry_path: Path, extra_args: list[str]) -> list[str]:
+    suffix = entry_path.suffix.lower()
+    entry = str(entry_path)
+
+    if suffix in (".py", ".pyw", ".pyc", ".pyz"):
+        return [sys.executable or "python", entry, *extra_args]
+    if suffix in (".sh", ".bash"):
+        shell = shutil.which("bash") or shutil.which("sh")
+        if not shell:
+            raise RuntimeError("Running shell entry points requires bash or sh.")
+        return [shell, entry, *extra_args]
+    if suffix in (".ps1",):
+        powershell = shutil.which("pwsh") or shutil.which("powershell")
+        if not powershell:
+            raise RuntimeError("Running PowerShell entry points requires pwsh or powershell.")
+        return [powershell, "-NoProfile", "-File", entry, *extra_args]
+    if suffix in (".bat", ".cmd"):
+        if os.name != "nt":
+            raise RuntimeError(f"Cannot run {suffix} entry points outside Windows.")
+        command = "call " + subprocess.list2cmdline([entry, *extra_args])
+        return ["cmd.exe", "/d", "/c", command]
+    if suffix in (".js", ".mjs", ".cjs"):
+        runtime = shutil.which("node")
+        if not runtime:
+            raise RuntimeError("Running JavaScript entry points requires Node.js.")
+        return [runtime, entry, *extra_args]
+    if suffix == ".jar":
+        runtime = shutil.which("java")
+        if not runtime:
+            raise RuntimeError("Running .jar entry points requires Java.")
+        return [runtime, "-jar", entry, *extra_args]
+    if suffix == ".rb":
+        runtime = shutil.which("ruby")
+        if not runtime:
+            raise RuntimeError("Running Ruby entry points requires Ruby.")
+        return [runtime, entry, *extra_args]
+    if suffix == ".pl":
+        runtime = shutil.which("perl")
+        if not runtime:
+            raise RuntimeError("Running Perl entry points requires Perl.")
+        return [runtime, entry, *extra_args]
+    if suffix == ".php":
+        runtime = shutil.which("php")
+        if not runtime:
+            raise RuntimeError("Running PHP entry points requires PHP.")
+        return [runtime, entry, *extra_args]
+    if suffix == ".dll":
+        runtime = shutil.which("dotnet")
+        if not runtime:
+            raise RuntimeError("Running .dll entry points requires the .NET runtime.")
+        return [runtime, entry, *extra_args]
+    if suffix in (".exe", ".com") and os.name != "nt":
+        wine = shutil.which("wine")
+        if wine:
+            return [wine, entry, *extra_args]
+        raise RuntimeError(f"Running {suffix} entry points on this OS requires Wine.")
+
+    if os.name != "nt":
+        entry_path.chmod(entry_path.stat().st_mode | 0o100)
+    return [entry, *extra_args]

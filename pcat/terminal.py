@@ -5,6 +5,7 @@ import ctypes
 import math
 import os
 import platform
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -128,6 +129,20 @@ def _get_clipboard_text() -> str:
                 return _decode_windows_output(proc.stdout).rstrip("\r\n")
         except Exception:
             pass
+    elif platform.system().lower() == "linux":
+        for command in (
+            ["wl-paste", "--no-newline"],
+            ["xclip", "-selection", "clipboard", "-o"],
+            ["xsel", "--clipboard", "--output"],
+        ):
+            if shutil.which(command[0]) is None:
+                continue
+            try:
+                proc = subprocess.run(command, capture_output=True, timeout=3)
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            if proc.returncode == 0:
+                return proc.stdout.decode("utf-8", errors="replace")
     return ""
 
 
