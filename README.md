@@ -80,6 +80,8 @@ pcat verify-signature dist/my_app.pcat
 pcat run dist/my_app.pcat
 pcat unpack dist/my_app.pcat -o unpacked
 pcat task list my_app
+pcat hook add --project . build -- pcat pack . --profile release
+pcat build
 pcat -o
 ```
 
@@ -120,6 +122,10 @@ Long options remain available. Short aliases accept values with or without `=`, 
 | `--exclude` | `-ex` | `pack`, `audit` |
 | `--dry-run` | `-dr` | `pack` |
 | `--incremental` | `-in` | `pack` |
+| `--backup` | `-b` | `pack` |
+| `--backup-full` | `-bf` | `pack` |
+| `--dictionary` | `-di` | `pack` |
+| `--dictionary-file` | `-df` | `pack` |
 | `--data-only` | `-do` | `pack` |
 | `--list-profiles` | `-lp` | `pack` |
 | `--include` | `-i` | `unpack` |
@@ -192,7 +198,7 @@ If no template is specified, `default_template` from the configuration is used. 
 ```text
 pcat pack <path> [-o <directory-or-file.pcat>] [--key <key>]
     [--chunk-kb <KB> | --chunk-mb <MB>] [--entry <path>] [--exclude <glob>]... [--dry-run]
-    [--data-only] [--profile <name>]
+    [--data-only] [--profile <name>] [--dictionary] [--backup | --backup-full [alt]]
 pcat pack --list-profiles
 pcat profiles
 ```
@@ -209,6 +215,16 @@ pcat profiles
 - `--profile <name>` applies a build profile. Explicitly supplied packing options take precedence over profile values.
 - `--workers <count>` sets the maximum worker threads used for reading and hashing; in incremental mode, independent per-file compression also uses workers. The default is based on the available CPU count. Parallelism is CPU-based; GPU acceleration is not used.
 - `--incremental` caches per-file compression results and reuses them on later builds when file contents are unchanged. The cache is stored under `~/.pcat/pack-cache` and can contain compressed copies of project files. Use `pcat clean --cache --yes` to remove it.
+- `--dictionary` tries the bundled `dictionary.pcatlib` word map. It indexes words by byte length and their first two bytes, then checks the full word before replacing it, so collisions cannot corrupt data. Variable-length token IDs support dictionaries up to 65,535 words. Only words used by the archive are embedded, and only when dictionary coding plus metadata is smaller than normal compression. Archives remain self-contained. This option cannot be combined with `--incremental`.
+- `--dictionary-file <file>` uses a custom dictionary instead of the bundled one, for example `pcat pack project --dictionary-file C:\Users\User\Desktop\word_map.json`.
+- `--backup` (`-b`) optionally creates `backup_pcat/<project>.backup` in the current directory. It stores key-protected parity data for repairing up to two missing or corrupted modules; it does not contain a copy of the source project. `--dry-run` never creates a backup.
+- A parity backup is approximately twice the size of the largest module when the archive has at least two modules. `pcat` warns if it exceeds 25% of the `.pcat` bundle size; using smaller chunks (and therefore more modules) reduces its share. A single-module archive needs only one parity block, so its backup can still be close to the module's size.
+- `--backup-full` (`-bf`) embeds a complete, key-protected copy of the `.pcat` bundle in every module. If the index or other modules are lost, `pcat restore <remaining-module.pcat>` reconstructs the index and all modules; then use `pcat unpack` as usual. This is intentionally opt-in and mutually exclusive with `--backup`.
+- `--backup-full alt` does the same and also writes a standalone full `.backup` copy under `pcat/backups` on each writable volume. The filename includes the project name and a random 8-character suffix; a copy can be restored with `pcat restore <file.backup>`. This targets writable volumes, which may not correspond to physically independent disks.
+- Full backups can make the archive much larger: each module carries roughly one more copy of the complete bundle. The archive data is already compressed and obfuscated, so compressing it again generally saves little. `--dry-run` estimates the resulting size; use this mode only when single-module recovery is worth the extra storage.
+- `pcat dictionary train <directory> -o <file.pcatlib>` generates a dictionary from repeated ASCII code words in the source files. It keeps up to 25,000 words by default (maximum 65,535); `--limit` changes that cap and `--force` allows replacing an existing library.
+- `pcat dictionary info [file]` shows the bundled or specified dictionary's format, word count, and checksum.
+- This is reversible word coding, not encryption. The archive stores the dictionary table needed to restore the original files.
 - `--version <value>` and `--note <text>` store project release metadata in the archive manifest. `pcat info` displays these fields.
 - `--list-profiles` and `pcat profiles` list profiles, their chunk sizes, executable settings, and descriptions.
 
@@ -282,6 +298,33 @@ pcat verify-signature <archive.pcat> [--key-file <key-file>]
 - `--key-file` selects the shared signing secret; both signer and verifier need the same secret file. Keep it private and distribute it separately from the archive and signature. `--archive-key` is only for reading a `.pcat` archive that uses a non-default archive key; it is not the signing secret.
 - HMAC is a shared-secret signature: any holder of the secret can sign and verify. It is not a public-key signature and does not provide non-repudiation. Do not commit the key file or attach it to a public release.
 
+### Embedded publisher stamp
+
+```text
+pcat publisher-keygen [-o <private-key>] [--public-key <public-key>]
+pcat stamp <archive.pcat> [--key-file <private-key>] [--archive-key <key>]
+pcat verify-stamp <archive.pcat> [--archive-key <key>]
+```
+
+- `publisher-keygen` creates an Ed25519 keypair. Keep the private key (default `~/.pcat/publisher.key`) private. The public key defaults to `publisher.pub` in the current directory; pin it as `pcat/publisher.pub` in the trusted build used by recipients, then distribute that build before sending stamped archives. Do not replace a pinned key without distributing a new trusted build.
+- `stamp` stores the Ed25519 signature and a random 128-bit offset in the archive index. Both the offset and the archive manifest/module hashes are covered by the signature. No separate `.sig` or signing key is needed to verify.
+- `verify-stamp` verifies against the public key pinned in the installed `pcat` package. A changed offset, manifest, or module invalidates the stamp. The verifier must use the matching archive key if the `.pcat` index uses a custom key.
+- The stamp authenticates archive contents as approved by the holder of the trusted private key; it does not prove which source commit or build process produced them. Archives created with `--backup-full` cannot be stamped afterward because their embedded recovery copy would remain unsigned.
+
+### Dependency libraries
+
+```text
+pcat deps bundle <project-directory> -o <file.pcatlib> [-r <requirements-file>] [--exclude <pattern>] [--force]
+pcat deps info <file.pcatlib>
+pcat deps verify <file.pcatlib>
+```
+
+- `bundle` downloads binary Python wheels for the current Python version and platform into a separate `.pcatlib` container. It reads `requirements.txt` when present, otherwise `[project].dependencies` from `pyproject.toml`; `--requirements` selects another requirements file. If no dependencies are declared, it scans `.py` imports, skips the standard library and local project modules, and maps the remaining imports to packages installed in the current Python environment.
+- During automatic scanning, repeat `--exclude <pattern>` to skip helper scripts or other paths that are not application dependencies. Patterns are relative to the project root and affect scanning only.
+- Auto-detection reports imports that are missing or cannot be mapped before downloading. It bundles the dependencies it can identify, but marks the library incomplete when any imports remain unresolved; add those packages to `requirements.txt` for a complete bundle.
+- Source distributions are not accepted, and the project is not modified. The library contains a pinned wheel list and each wheel's SHA-256. Send the resulting `.pcatlib` alongside the project/archive.
+- The wheelhouse is platform-specific and is not installed automatically. `info` lists its packages; `verify` checks its structure and wheel hashes for accidental corruption, not publisher authenticity. These dependency libraries use a different format from the word-map `.pcatlib` files used by `pcat pack --dictionary`; use the matching `pcat deps` or `pcat dictionary` command.
+
 ### Inspect, verify, and extract archives
 
 ```text
@@ -289,14 +332,21 @@ pcat inspect <file.pcat> [--key <key>] [--json]
 pcat verify <file.pcat> [--key <key>]
 pcat info <file.pcat> [--key <key>]
 pcat unpack <file.pcat> [-o <directory>] [--key <key>] [--include <glob>]...
+pcat repair <file.pcat> [--key <key>] [--backup <file.backup>]
+pcat restore <module.pcat|file.backup> [-o <directory>] [--key <key>]
 ```
 
 - `inspect` is the detailed view: it lists every module and file, archive sizes, checksums, integrity statuses, and each file's raw size, compressed size, and compression ratio. `--json` outputs the same report as JSON. For legacy archives with one shared compressed stream, each file's compressed size is an estimate based on compressing that file separately; it is marked `~` in text output. Incremental per-file archives show the stored compressed size.
 - `verify` checks the integrity of the modules and archive contents. It exits with a non-zero status if it finds errors.
-- `info` gives a concise summary: project, version, note, creation date, file/module counts, raw and compressed payload sizes, and estimated bundle size. It does not list every file or verify module integrity; use `inspect` or `verify` for that.
+- `info` gives a concise summary: project, version, note, creation date, file/module counts, raw and compressed payload sizes, and bundle size (including embedded recovery data in present modules). It does not list every file or verify module integrity; use `inspect` or `verify` for that.
 - `unpack` verifies and extracts files. `-o`, `--output` sets the destination directory. By default, `<project-name>_unpacked` is created in the current directory.
+- `repair` checks the archive's module chunks and reconstructs up to two missing or corrupted chunks from the parity backup. The index and all remaining chunks must be available and valid. By default, it looks for `backup_pcat/<project>.backup` in the current directory (or next to the archive's output folder); `--backup` selects another backup file.
+- `restore` reconstructs a full `.pcat` bundle from a module created with `--backup-full`, or from a standalone full `.backup` copy created with `--backup-full alt`. The output directory defaults to `<project>_restored`; pass `-o` to choose another location.
+- `--key` is optional when the archive uses the configured default key. If it was packed with a custom key, provide the same key with `--key`; the parity data is encrypted and authenticated with that key.
+- Backups created by older `pcat` versions contain only one parity block and can repair only one missing chunk. To repair two chunks, repack the source with the current version and `--backup`.
+- Backup protection uses the `.pcat` key scheme; it is not intended as strong cryptographic protection for sensitive data.
 - `--include <glob>` extracts only matching relative paths. Repeat it to include multiple patterns.
-- `--key` specifies the archive key for all four commands; the configured key is used by default.
+- `--key` specifies the archive key for archive commands that accept it; the configured key is used by default.
 
 ### Merge and split archives
 
@@ -354,6 +404,10 @@ Run profiles and tasks are defined in a project's `pcat.json`:
       ["python", "-m", "compileall", "."],
       ["python", "-m", "unittest"]
     ]
+  },
+  "hooks": {
+    "build": ["pcat", "pack", ".", "--profile", "release"],
+    "check": ["python", "-m", "unittest"]
   }
 }
 ```
@@ -362,6 +416,33 @@ Run profiles and tasks are defined in a project's `pcat.json`:
 - `pcat task list [project]` lists configured tasks.
 - `pcat task run <name> [project] [--yes]` previews and runs a task. A task may be one argument array or a sequence of argument arrays. Each command runs directly (without a shell), in the project directory; a sequence stops at the first non-zero exit code. The final command receives any additional CLI arguments only when invoked through the Python API.
 - Running a task executes the commands configured in the project's `pcat.json`; review that file before accepting the confirmation.
+
+#### Named command hooks
+
+Hooks are project-local command aliases stored in the `hooks` object in `pcat.json`. They are not automatic lifecycle callbacks: add a hook, then invoke it explicitly.
+
+```text
+pcat hook add --project <directory> <name> -- <command> [arguments...]
+pcat hook list [--project <directory>]
+pcat hook run --project <directory> <name> [-- <arguments...>]
+pcat hook remove <name> [--project <directory>]
+```
+
+For example, from a project directory:
+
+```text
+pcat hook add --project . build -- pcat pack . -cm 16
+pcat build --dry-run
+pcat hook run --project . build -- --dry-run
+pcat hook list
+pcat hook remove build
+```
+
+- `hook add` stores the command as an argument array and preserves the other project configuration. Registering an existing name replaces its command.
+- Hook names must start with an ASCII letter or digit and may also contain hyphens and underscores. They cannot conflict with built-in or loaded plugin commands.
+- `pcat <name> [arguments...]` runs a hook from the current project's directory. `pcat hook run --project <directory> <name>` selects a project explicitly. Arguments supplied at launch are appended to the configured command.
+- Hook commands run directly, without a shell, with the project directory as their working directory. Shell syntax such as `&&` is not interpreted. The hook's exit code is returned by `pcat`.
+- Adding and removing a hook changes only `pcat.json`; it does not run the configured command. Review the command before executing it. Hooks can run arbitrary programs with the permissions of the current user, so only use commands you trust.
 
 ### Local project history and archive tools
 

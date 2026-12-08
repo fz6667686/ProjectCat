@@ -13,10 +13,25 @@ import time
 import uuid
 import zlib
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PureWindowsPath
 
+from pcat.backup import (
+    attach_full_backup_to_chunks,
+    create_chunk_backup,
+    create_full_backup_envelope,
+    write_full_backup_copies,
+)
 from pcat.config import load_config
+from pcat.dictionary import (
+    DICTIONARY_FORMAT,
+    decode_words,
+    decode_words_v1,
+    dictionary_id,
+    encode_words,
+    load_dictionary,
+    words_from_metadata,
+)
 
 MAGIC_INDEX = b"PCATIDX\x01"
 MAGIC_CHUNK = b"PCATMOD\x01"
@@ -37,6 +52,8 @@ DEFAULT_IGNORE_DIRS = {
     "build",
     ".idea",
     ".vscode",
+    "backup_pcat",
+    "dist_pcat",
 }
 
 DEFAULT_IGNORE_EXTS = {".pyc", ".pyo", ".pyd"}
@@ -83,6 +100,10 @@ class PackResult:
     packed_bytes: int
     executable: bool
     entry_point: str | None
+    dictionary_used: bool = False
+    backup_path: Path | None = None
+    full_backup_paths: list[Path] = field(default_factory=list)
+    full_backup_warnings: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -95,6 +116,7 @@ class PackPreview:
     estimated_packed_bytes: int
     executable: bool
     entry_point: str | None
+    dictionary_used: bool = False
 
 
 def _read_pack_file(item: tuple[str, Path]) -> tuple[str, bytes, str]:
@@ -163,14 +185,33 @@ def iter_file_payloads(
     manifest: dict,
 ) -> list[tuple[dict, bytes]]:
     files = manifest.get("files", [])
-    if manifest.get("payload_format") == "per-file-zlib-v1":
+    payload_format = manifest.get("payload_format")
+    if payload_format in {
+        "per-file-zlib-v1",
+        "per-file-dictionary-zlib-v1",
+        "per-file-dictionary-zlib-v2",
+    }:
+        words: list[bytes] | None = None
+        if payload_format in {
+            "per-file-dictionary-zlib-v1",
+            "per-file-dictionary-zlib-v2",
+        }:
+            words, _ = words_from_metadata(manifest.get("dictionary"))
         results: list[tuple[dict, bytes]] = []
         for item in files:
             offset = int(item["compressed_offset"])
             size = int(item["compressed_size"])
             if offset < 0 or size < 0 or offset + size > len(compressed_payload):
                 raise ValueError(f"Invalid compressed payload range for: {item.get('path', '')}")
-            results.append((item, zlib.decompress(compressed_payload[offset : offset + size])))
+            file_bytes = zlib.decompress(compressed_payload[offset : offset + size])
+            if item.get("dictionary_encoded"):
+                if words is None:
+                    raise ValueError("File requires an unavailable .pcatlib dictionary")
+                if payload_format == "per-file-dictionary-zlib-v1":
+                    file_bytes = decode_words_v1(file_bytes, words)
+                else:
+                    file_bytes = decode_words(file_bytes, words)
+            results.append((item, file_bytes))
         return results
 
     raw_payload = zlib.decompress(compressed_payload)
@@ -182,6 +223,104 @@ def iter_file_payloads(
             raise ValueError(f"Invalid payload range for: {item.get('path', '')}")
         results.append((item, raw_payload[offset : offset + size]))
     return results
+
+
+def _dictionary_payload(
+    items: list[tuple[str, bytes, str]],
+    words: list[bytes],
+) -> tuple[bytes, list[dict[str, object]], bool, list[bytes]]:
+    preliminaries: list[tuple[str, bytes, str, bytes, bytes, bool, set[int]]] = []
+    selected_global_ids: set[int] = set()
+    for relative, raw, checksum in items:
+        encoded, used_ids = encode_words(raw, words)
+        raw_compressed = zlib.compress(raw, level=9)
+        encoded_compressed = zlib.compress(encoded, level=9)
+        use_dictionary = len(encoded_compressed) < len(raw_compressed)
+        if use_dictionary:
+            selected_global_ids.update(used_ids)
+        preliminaries.append(
+            (
+                relative,
+                raw,
+                checksum,
+                raw_compressed,
+                encoded_compressed,
+                use_dictionary,
+                used_ids,
+            )
+        )
+
+    embedded_words = [words[token_id - 1] for token_id in sorted(selected_global_ids)]
+    local_id_map = {
+        global_id: local_id
+        for local_id, global_id in enumerate(sorted(selected_global_ids), start=1)
+    }
+    payload = bytearray()
+    entries: list[dict[str, object]] = []
+    raw_offset = 0
+    used = False
+
+    for (
+        relative,
+        raw,
+        checksum,
+        raw_compressed,
+        _,
+        use_dictionary,
+        _,
+    ) in preliminaries:
+        if use_dictionary:
+            encoded, _ = encode_words(raw, words, id_map=local_id_map)
+            encoded_compressed = zlib.compress(encoded, level=9)
+            if len(encoded_compressed) >= len(raw_compressed):
+                use_dictionary = False
+                compressed_file = raw_compressed
+            else:
+                compressed_file = encoded_compressed
+        else:
+            compressed_file = raw_compressed
+        used = used or use_dictionary
+        entries.append(
+            {
+                "path": relative,
+                "offset": raw_offset,
+                "size": len(raw),
+                "sha256": checksum,
+                "compressed_offset": len(payload),
+                "compressed_size": len(compressed_file),
+                "dictionary_encoded": use_dictionary,
+            }
+        )
+        payload.extend(compressed_file)
+        raw_offset += len(raw)
+
+    return bytes(payload), entries, used, embedded_words
+
+
+def _dictionary_is_smaller(
+    candidate_payload: bytes,
+    candidate_entries: list[dict[str, object]],
+    baseline_payload: bytes,
+    baseline_entries: list[dict[str, object]],
+    dictionary_metadata: dict[str, object],
+) -> bool:
+    baseline_metadata = json.dumps(
+        {"files": baseline_entries},
+        separators=(",", ":"),
+        ensure_ascii=True,
+    ).encode("utf-8")
+    candidate_metadata = json.dumps(
+        {
+            "payload_format": "per-file-dictionary-zlib-v2",
+            "files": candidate_entries,
+            "dictionary": dictionary_metadata,
+        },
+        separators=(",", ":"),
+        ensure_ascii=True,
+    ).encode("utf-8")
+    baseline_size = len(baseline_payload) + len(zlib.compress(baseline_metadata, level=9))
+    candidate_size = len(candidate_payload) + len(zlib.compress(candidate_metadata, level=9))
+    return candidate_size < baseline_size
 
 
 def _read_project_config(source: Path) -> dict[str, object]:
@@ -374,7 +513,10 @@ def preview_pack(
     project_version: str | None = None,
     note: str | None = None,
     incremental: bool = False,
+    dictionary: bool | str | Path = False,
 ) -> PackPreview:
+    if incremental and dictionary:
+        raise ValueError("--dictionary cannot be combined with --incremental")
     cfg = load_config()
     effective_chunk_kb = cfg.chunk_kb if chunk_size_kb is None else chunk_size_kb
     _, files, project, is_executable, norm_entry = _prepare_pack(
@@ -389,6 +531,8 @@ def preview_pack(
     file_list: list[tuple[str, int]] = []
     manifest_files: list[dict[str, object]] = []
     read_items = _read_pack_files(files, workers)
+    dictionary_used = False
+    dictionary_metadata: dict[str, object] | None = None
     if incremental:
         compressed_items = _compress_files(read_items, workers, write_cache=False)
         compressed_parts: list[bytes] = []
@@ -430,6 +574,33 @@ def preview_pack(
             offset += len(file_bytes)
         compressed_bytes += len(compressor.flush())
 
+        if dictionary:
+            dictionary_path = dictionary if isinstance(dictionary, (str, Path)) else None
+            words, words_id = load_dictionary(dictionary_path)
+            (
+                candidate_payload,
+                candidate_entries,
+                used,
+                embedded_words,
+            ) = _dictionary_payload(read_items, words)
+            metadata = {
+                "format": DICTIONARY_FORMAT,
+                "sha256": dictionary_id(embedded_words),
+                "library_sha256": words_id,
+                "words": [word.decode("ascii") for word in embedded_words],
+            }
+            if used and _dictionary_is_smaller(
+                candidate_payload,
+                candidate_entries,
+                zlib.compress(b"".join(item[1] for item in read_items), level=9),
+                manifest_files,
+                metadata,
+            ):
+                compressed_bytes = len(candidate_payload)
+                manifest_files = candidate_entries
+                dictionary_used = True
+                dictionary_metadata = metadata
+
     if effective_chunk_kb <= 0:
         chunk_count = 1
         chunk_bytes = max(1, compressed_bytes)
@@ -468,6 +639,9 @@ def preview_pack(
     }
     if incremental:
         manifest["payload_format"] = "per-file-zlib-v1"
+    elif dictionary_used:
+        manifest["payload_format"] = "per-file-dictionary-zlib-v2"
+        manifest["dictionary"] = dictionary_metadata
     if project_version is not None:
         manifest["project_version"] = project_version
     if note is not None:
@@ -487,6 +661,7 @@ def preview_pack(
         estimated_packed_bytes=estimated_index_bytes + estimated_module_bytes,
         executable=is_executable,
         entry_point=norm_entry,
+        dictionary_used=dictionary_used,
     )
 
 
@@ -502,7 +677,19 @@ def pack_project(
     project_version: str | None = None,
     note: str | None = None,
     incremental: bool = False,
+    dictionary: bool | str | Path = False,
+    create_backup: bool = False,
+    backup_directory: str | Path | None = None,
+    full_backup: str | None = None,
+    profile_name: str | None = None,
+    profile_description: str | None = None,
 ) -> PackResult:
+    if incremental and dictionary:
+        raise ValueError("--dictionary cannot be combined with --incremental")
+    if create_backup and full_backup is not None:
+        raise ValueError("--backup and --backup-full cannot be combined")
+    if full_backup not in {None, "embedded", "alt"}:
+        raise ValueError("Full backup mode must be 'embedded' or 'alt'")
     cfg = load_config()
     eff_key = cfg.default_key if key is None else key
     eff_chunk_kb = cfg.chunk_kb if chunk_size_kb is None else chunk_size_kb
@@ -574,6 +761,34 @@ def pack_project(
 
     if not incremental:
         compressed = zlib.compress(bytes(payload_buf), level=9)
+    dictionary_metadata: dict[str, object] | None = None
+    dictionary_used = False
+    if dictionary and not incremental:
+        dictionary_path = dictionary if isinstance(dictionary, (str, Path)) else None
+        words, words_id = load_dictionary(dictionary_path)
+        (
+            candidate_payload,
+            candidate_entries,
+            used,
+            embedded_words,
+        ) = _dictionary_payload(read_items, words)
+        metadata = {
+            "format": DICTIONARY_FORMAT,
+            "sha256": dictionary_id(embedded_words),
+            "library_sha256": words_id,
+            "words": [word.decode("ascii") for word in embedded_words],
+        }
+        if used and _dictionary_is_smaller(
+            candidate_payload,
+            candidate_entries,
+            compressed,
+            manifest_entries,
+            metadata,
+        ):
+            compressed = candidate_payload
+            manifest_entries = candidate_entries
+            dictionary_metadata = metadata
+            dictionary_used = True
     salt = os.urandom(16)
 
     if eff_chunk_kb <= 0:
@@ -622,10 +837,16 @@ def pack_project(
     }
     if incremental:
         index_payload["payload_format"] = "per-file-zlib-v1"
+    elif dictionary_used:
+        index_payload["payload_format"] = "per-file-dictionary-zlib-v2"
+        index_payload["dictionary"] = dictionary_metadata
     if project_version is not None:
         index_payload["project_version"] = project_version
     if note is not None:
         index_payload["note"] = note
+    if profile_name is not None:
+        index_payload["profile"] = profile_name
+        index_payload["profile_description"] = profile_description or ""
     raw_manifest = json.dumps(index_payload, ensure_ascii=False).encode("utf-8")
     comp_manifest = zlib.compress(raw_manifest, level=9)
     obf_manifest = _xor_transform(comp_manifest, key=eff_key, salt=salt, chunk_index=0xFFFFFFFF)
@@ -635,6 +856,36 @@ def pack_project(
     index_path.write_bytes(index_header + obf_manifest)
     total_packed += len(index_header) + len(obf_manifest)
 
+    backup_path = None
+    full_backup_paths: list[Path] = []
+    full_backup_warnings: list[str] = []
+    if create_backup:
+        backup_path = create_chunk_backup(
+            index_path=index_path,
+            project=default_name,
+            chunk_paths=chunk_paths,
+            chunk_metadata=chunk_meta,
+            key=eff_key,
+            salt=salt,
+            output_directory=backup_directory,
+        )
+    if full_backup is not None:
+        full_backup_envelope = create_full_backup_envelope(
+            index_path=index_path,
+            chunk_paths=chunk_paths,
+            key=eff_key,
+            salt=salt,
+        )
+        total_packed += attach_full_backup_to_chunks(
+            chunk_paths,
+            full_backup_envelope,
+        )
+        if full_backup == "alt":
+            full_backup_paths, full_backup_warnings = write_full_backup_copies(
+                full_backup_envelope,
+                default_name,
+            )
+
     return PackResult(
         index_path=index_path,
         chunk_paths=chunk_paths,
@@ -643,6 +894,10 @@ def pack_project(
         packed_bytes=total_packed,
         executable=bool(executable),
         entry_point=norm_entry,
+        dictionary_used=dictionary_used,
+        backup_path=backup_path,
+        full_backup_paths=full_backup_paths,
+        full_backup_warnings=full_backup_warnings,
     )
 
 

@@ -21,6 +21,7 @@ env/
 .pcat/
 out/
 snaps/
+backup_pcat/
 temp_test.txt
 *.bin
 

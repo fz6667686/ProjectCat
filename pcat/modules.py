@@ -191,6 +191,10 @@ def pack_with_profile(
     project_version: str | None = None,
     note: str | None = None,
     incremental: bool = False,
+    dictionary: bool | str | Path = False,
+    create_backup: bool = False,
+    backup_directory: str | Path | None = None,
+    full_backup: str | None = None,
 ) -> tuple[PackResult, str | None]:
     profiles = get_build_profiles()
     eff_key, eff_chunk, eff_entry, eff_exec, eff_out, applied_profile = _resolve_profile_options(
@@ -214,19 +218,17 @@ def pack_with_profile(
         project_version=project_version,
         note=note,
         incremental=incremental,
+        dictionary=dictionary,
+        create_backup=create_backup,
+        backup_directory=backup_directory,
+        full_backup=full_backup,
+        profile_name=applied_profile,
+        profile_description=(
+            profiles[applied_profile].get("description", "")
+            if applied_profile is not None
+            else None
+        ),
     )
-
-    cfg = load_config()
-    actual_key = cfg.default_key if eff_key is None else eff_key
-    idx_path, salt, manifest = read_manifest(res.index_path, key=actual_key)
-    if applied_profile is not None:
-        manifest["profile"] = applied_profile
-        manifest["profile_description"] = profiles[applied_profile].get("description", "")
-    raw_manifest = json.dumps(manifest, ensure_ascii=False).encode("utf-8")
-    comp_manifest = zlib.compress(raw_manifest, level=9)
-    obf_manifest = _xor_transform(comp_manifest, key=actual_key, salt=salt, chunk_index=0xFFFFFFFF)
-    index_header = MAGIC_INDEX + salt + struct.pack("<I", len(obf_manifest))
-    idx_path.write_bytes(index_header + obf_manifest)
 
     return res, applied_profile
 
@@ -244,6 +246,7 @@ def preview_with_profile(
     project_version: str | None = None,
     note: str | None = None,
     incremental: bool = False,
+    dictionary: bool | str | Path = False,
 ) -> tuple[PackPreview, str | None, str | Path | None]:
     _, eff_chunk, eff_entry, eff_exec, eff_out, applied_profile = _resolve_profile_options(
         profile_name,
@@ -264,6 +267,7 @@ def preview_with_profile(
         project_version=project_version,
         note=note,
         incremental=incremental,
+        dictionary=dictionary,
     )
     return preview, applied_profile, eff_out
 
@@ -359,7 +363,12 @@ def inspect_archive(index_file: str | Path, key: str | None = None) -> ModuleIns
                     issues.append(f"Payload checksum mismatch for entry: {rel}")
                 stored_compressed_size = f_meta.get("compressed_size")
                 has_stored_size = (
-                    manifest.get("payload_format") == "per-file-zlib-v1"
+                    manifest.get("payload_format")
+                    in {
+                        "per-file-zlib-v1",
+                        "per-file-dictionary-zlib-v1",
+                        "per-file-dictionary-zlib-v2",
+                    }
                     and isinstance(stored_compressed_size, int)
                     and stored_compressed_size >= 0
                 )
@@ -391,7 +400,12 @@ def inspect_archive(index_file: str | Path, key: str | None = None) -> ModuleIns
         for f_meta in manifest.get("files", []):
             stored_compressed_size = f_meta.get("compressed_size")
             if not (
-                manifest.get("payload_format") == "per-file-zlib-v1"
+                manifest.get("payload_format")
+                in {
+                    "per-file-zlib-v1",
+                    "per-file-dictionary-zlib-v1",
+                    "per-file-dictionary-zlib-v2",
+                }
                 and isinstance(stored_compressed_size, int)
                 and stored_compressed_size >= 0
             ):

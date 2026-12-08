@@ -9,9 +9,15 @@ import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 from pcat import __app_name__ as app_name, __version__ as version
 from pcat.audit import audit_project
+from pcat.backup import (
+    BACKUP_SIZE_WARNING_RATIO,
+    repair_archive_chunk,
+    restore_full_backup,
+)
 from pcat.box import (
     _is_pid_running,
     _kill_pid,
@@ -30,7 +36,15 @@ from pcat.config import (
     reset_config,
     set_config_value,
 )
+from pcat.deps import bundle_dependencies, inspect_dependency_library
+from pcat.dictionary import (
+    DICTIONARY_FORMAT,
+    MAX_DICTIONARY_WORDS,
+    load_dictionary,
+    train_dictionary,
+)
 from pcat.doctor import run_doctor
+from pcat.hooks import add_hook, get_hooks, remove_hook, run_hook
 from pcat.local import (
     add_to_vault,
     clear_pack_cache,
@@ -54,7 +68,13 @@ from pcat.modules import (
     preview_with_profile,
     split_archive,
 )
-from pcat.packer import MAGIC_CHUNK, read_manifest, run_project, unpack_project
+from pcat.packer import (
+    MAGIC_CHUNK,
+    _safe_child_path,
+    read_manifest,
+    run_project,
+    unpack_project,
+)
 from pcat.project import get_tasks, run_task
 from pcat.plugins import DEFAULT_PLUGINS_DIR, create_plugin_template, get_plugin_manager
 from pcat.serv import (
@@ -82,10 +102,15 @@ from pcat.serv import (
     serv_delete,
 )
 from pcat.signatures import (
+    DEFAULT_PUBLISHER_KEY_FILE,
     DEFAULT_SIGNING_KEY_FILE,
+    TRUSTED_PUBLISHER_KEY_FILE,
+    generate_publisher_keypair,
     generate_signing_key,
     sign_archive,
+    stamp_archive,
     verify_archive_signature,
+    verify_archive_stamp,
 )
 from pcat.templates import (
     BUILTIN_TEMPLATE_NAMES,
@@ -109,8 +134,10 @@ Usage:
   pcat new --list                           List built-in and custom project templates
   pcat pack <path> [-o out] [--key k] [--chunk-kb n | --chunk-mb n] [--entry file]
                                             [--exclude glob] [--dry-run]
-                                            [--data-only] [--profile name] [--workers n]
-                                            [--incremental] [--version v] [--note text]
+                                            [--data-only] [--profile name] [--workers n] [--dictionary]
+                                            [--dictionary-file file.pcatlib]
+                                            [--incremental] [--backup | --backup-full [alt]]
+                                            [--version v] [--note text]
                                             Pack project into .pcat modules (0 or -1 = 1 single file)
   pcat pack --list-profiles                 List available build profiles and descriptions
   pcat profiles                             List available build profiles and descriptions
@@ -121,10 +148,16 @@ Usage:
   pcat audit <directory> [--max-file-mb n] [--exclude glob] [--entry file] [--json]
                                             Report large files, links, credential patterns, and executables
   pcat signing-keygen [-o keyfile]          Generate a private HMAC signing key
+  pcat publisher-keygen [-o private] [--public-key file]
+                                            Generate an Ed25519 publisher keypair
   pcat sign <file.pcat> [--key-file file] [--signature file] [--archive-key k]
                                             Sign an archive and its referenced modules
   pcat verify-signature <file.pcat> [--key-file file] [--signature file] [--archive-key k]
                                             Verify an archive HMAC signature
+  pcat stamp <file.pcat> [--key-file private] [--archive-key k]
+                                            Embed a publisher signature and signed offset
+  pcat verify-stamp <file.pcat> [--archive-key k]
+                                            Verify the embedded publisher signature
   pcat inspect <file.pcat> [-k key] [-j]
                                             Show archive structure and per-file compression/integrity
   pcat verify <file.pcat> [--key k]          Verify archive chunks and file payloads
@@ -138,6 +171,10 @@ Usage:
                                             Run executable or interpreted .pcat entry point
   pcat unpack <file.pcat> [-o dir] [--key k]
                                             Verify & unpack .pcat modules into directory
+  pcat repair <file.pcat> [--key k] [--backup file.backup]
+                                            Repair up to two damaged or missing module chunks
+  pcat restore <module.pcat|file.backup> [-o dir] [--key k]
+                                            Restore a full .pcat bundle from a full backup
   pcat info <file.pcat> [-k key]            Show a concise archive summary
   pcat snapshot <create|list|diff|restore> ...
                                             Save, compare, and restore local project snapshots
@@ -146,8 +183,23 @@ Usage:
   pcat compare <file.pcat> <directory>      Compare an archive with a project directory
   pcat duplicates <directory>               Find identical files by SHA-256
   pcat task <list|run> ...                  Run project tasks configured in pcat.json
+  pcat hook add --project dir <name> -- <command...>
+                                            Register a named project command alias
+  pcat hook list [--project dir]            List named project command aliases
+  pcat hook run --project dir <name> [-- args...]
+                                            Run a named command with extra arguments
+  pcat hook remove <name> [--project dir]   Remove a named command alias
+  pcat dictionary info [file]                Show a bundled or custom .pcatlib dictionary
+  pcat dictionary train <path> -o <file.pcatlib> [--limit n]
+                                            Generate a word dictionary from source files
+  pcat deps bundle <project> -o <file.pcatlib> [-r requirements.txt] [--force]
+                                            Bundle declared or detected Python dependencies
+  pcat deps info <file.pcatlib>              Verify and list dependency library contents
+  pcat deps verify <file.pcatlib>            Verify dependency wheel hashes
   Common option aliases: --chunk-kb/-ck, --chunk-mb/-cm, --key/-k, --entry/-e,
-                         --profile/-pr, --workers/-w, --exclude/-ex, --dry-run/-dr
+                         --profile/-pr, --workers/-w, --exclude/-ex, --dry-run/-dr,
+                         --dictionary/-di, --dictionary-file/-df, --backup/-b,
+                         --backup-full/-bf
   pcat box up <path_or_pcat> [--key k] [--venv] [-y]
                                             Start project in a box workspace (not an OS sandbox)
   pcat box run <path_or_pcat> [--key k] [--venv] [--keep] [-y] [-- args...]
@@ -187,23 +239,42 @@ Usage:
   pcat config reset                         Reset config to defaults
 """
 
+ASCII_ART = r"""
+        _..---...,""-._     ,/}/)
+     .''        ,      ``..'(/-<
+    /   _      {      )         \
+   ;   _ `.     `.   <         a(
+ ,'   ( \  )      `.  \ __.._ .: y
+(  <\_-) )'-.____...\  `._   //-'
+ `. `-' /-._)))      `-._)))
+   `...'         
+"""
+
 BUILTIN_COMMANDS = (
     "pack",
     "profiles",
     "inspect",
     "verify",
+    "repair",
+    "restore",
     "diff",
     "doctor",
+    "dictionary",
+    "deps",
     "audit",
     "signing-keygen",
+    "publisher-keygen",
     "sign",
     "verify-signature",
+    "stamp",
+    "verify-stamp",
     "snapshot",
     "vault",
     "clean",
     "compare",
     "duplicates",
     "task",
+    "hook",
     "merge",
     "split",
     "plugins",
@@ -470,6 +541,105 @@ def _build_parser(include_plugins: bool = True) -> argparse.ArgumentParser:
         action="store_true",
         help="Cache per-file compression results for reuse in later builds",
     )
+    p_pack.add_argument(
+        "-di",
+        "--dictionary",
+        action="store_true",
+        help="Try the bundled .pcatlib word map when it makes the archive smaller",
+    )
+    p_pack.add_argument(
+        "-df",
+        "--dictionary-file",
+        default=None,
+        help="Use this .pcatlib word map (also enables dictionary encoding)",
+    )
+    pack_backup_args = p_pack.add_mutually_exclusive_group()
+    pack_backup_args.add_argument(
+        "-b",
+        "--backup",
+        action="store_true",
+        help="Create a key-protected parity backup for repairing up to two module chunks",
+    )
+    pack_backup_args.add_argument(
+        "-bf",
+        "--backup-full",
+        nargs="?",
+        const="embedded",
+        default=None,
+        choices=("embedded", "alt"),
+        help=(
+            "Embed a full archive backup in every module; use 'alt' to also copy it "
+            "to pcat\\backups on writable volumes"
+        ),
+    )
+
+    p_dictionary = sub.add_parser("dictionary")
+    p_dictionary_sub = p_dictionary.add_subparsers(dest="dictionary_action")
+    p_dictionary_info = p_dictionary_sub.add_parser(
+        "info",
+        help="Show bundled or custom dictionary details",
+    )
+    p_dictionary_info.add_argument(
+        "library",
+        nargs="?",
+        default=None,
+        help="Optional .pcatlib/JSON dictionary path",
+    )
+    p_dictionary_train = p_dictionary_sub.add_parser(
+        "train",
+        help="Generate a .pcatlib word map from source files",
+    )
+    p_dictionary_train.add_argument("source", help="Source file or project directory")
+    p_dictionary_train.add_argument("-o", "--output", required=True, help="Output .pcatlib path")
+    p_dictionary_train.add_argument(
+        "--limit",
+        type=int,
+        default=25000,
+        help=f"Maximum number of dictionary words (1-{MAX_DICTIONARY_WORDS})",
+    )
+    p_dictionary_train.add_argument(
+        "-f",
+        "--force",
+        action="store_true",
+        help="Replace an existing output dictionary",
+    )
+
+    p_deps = sub.add_parser("deps")
+    p_deps_sub = p_deps.add_subparsers(dest="deps_action")
+    p_deps_bundle = p_deps_sub.add_parser(
+        "bundle",
+        help="Bundle Python dependency wheels into a .pcatlib file",
+    )
+    p_deps_bundle.add_argument("project", help="Project directory")
+    p_deps_bundle.add_argument("-o", "--output", required=True, help="Output .pcatlib path")
+    p_deps_bundle.add_argument(
+        "-r",
+        "--requirements",
+        default=None,
+        help=(
+            "Requirements file (defaults to requirements.txt, then pyproject.toml; "
+            "otherwise scans .py imports)"
+        ),
+    )
+    p_deps_bundle.add_argument(
+        "-f",
+        "--force",
+        action="store_true",
+        help="Replace an existing dependency library",
+    )
+    p_deps_bundle.add_argument(
+        "--exclude",
+        action="append",
+        default=[],
+        metavar="PATTERN",
+        help="Skip matching project paths during automatic .py import scanning (repeatable)",
+    )
+    for action in ("info", "verify"):
+        p_deps_check = p_deps_sub.add_parser(
+            action,
+            help="Inspect and verify a dependency library",
+        )
+        p_deps_check.add_argument("library", help="Dependency .pcatlib path")
 
     sub.add_parser("profiles")
 
@@ -520,6 +690,19 @@ def _build_parser(include_plugins: bool = True) -> argparse.ArgumentParser:
         help="Destination key file (default: ~/.pcat/signing.key)",
     )
 
+    p_publisher_keygen = sub.add_parser("publisher-keygen")
+    p_publisher_keygen.add_argument(
+        "-o",
+        "--output",
+        default=str(DEFAULT_PUBLISHER_KEY_FILE),
+        help="Destination private key (default: ~/.pcat/publisher.key)",
+    )
+    p_publisher_keygen.add_argument(
+        "--public-key",
+        default="publisher.pub",
+        help="Output public key; pin it in the trusted pcat build",
+    )
+
     p_sign = sub.add_parser("sign")
     p_sign.add_argument("archive", help="Archive index file to sign")
     p_sign.add_argument(
@@ -541,6 +724,20 @@ def _build_parser(include_plugins: bool = True) -> argparse.ArgumentParser:
     )
     p_signature_verify.add_argument("-sf", "--signature", default=None, help="Signature sidecar path")
     p_signature_verify.add_argument("-ak", "--archive-key", default=None, help="Archive obfuscation key")
+
+    p_stamp = sub.add_parser("stamp")
+    p_stamp.add_argument("archive", help="Archive index file to stamp")
+    p_stamp.add_argument(
+        "-sk",
+        "--key-file",
+        default=str(DEFAULT_PUBLISHER_KEY_FILE),
+        help="Publisher Ed25519 private key (default: ~/.pcat/publisher.key)",
+    )
+    p_stamp.add_argument("-ak", "--archive-key", default=None, help="Archive obfuscation key")
+
+    p_verify_stamp = sub.add_parser("verify-stamp")
+    p_verify_stamp.add_argument("archive", help="Archive index file to verify")
+    p_verify_stamp.add_argument("-ak", "--archive-key", default=None, help="Archive obfuscation key")
 
     p_snapshot = sub.add_parser("snapshot")
     snapshot_sub = p_snapshot.add_subparsers(dest="snapshot_action")
@@ -597,6 +794,26 @@ def _build_parser(include_plugins: bool = True) -> argparse.ArgumentParser:
     p_task_run.add_argument("name", help="Task name from pcat.json")
     p_task_run.add_argument("project", nargs="?", default=".", help="Project directory")
     p_task_run.add_argument("-y", "--yes", action="store_true", help="Run without confirmation")
+
+    p_hook = sub.add_parser("hook")
+    hook_sub = p_hook.add_subparsers(dest="hook_action")
+    p_hook_add = hook_sub.add_parser("add")
+    p_hook_add.add_argument("--project", default=".", help="Project directory")
+    p_hook_add.add_argument("name", help="Hook name used as 'pcat <name>'")
+    p_hook_add.add_argument(
+        "hook_command",
+        nargs=argparse.REMAINDER,
+        help="Command and arguments, separated from options with '--'",
+    )
+    p_hook_list = hook_sub.add_parser("list")
+    p_hook_list.add_argument("--project", default=".", help="Project directory")
+    p_hook_run = hook_sub.add_parser("run")
+    p_hook_run.add_argument("--project", default=".", help="Project directory")
+    p_hook_run.add_argument("name", help="Hook name")
+    p_hook_run.add_argument("extra_args", nargs=argparse.REMAINDER, help="Arguments passed to the command")
+    p_hook_remove = hook_sub.add_parser("remove")
+    p_hook_remove.add_argument("name", help="Hook name")
+    p_hook_remove.add_argument("--project", default=".", help="Project directory")
 
     p_merge = sub.add_parser("merge")
     p_merge.add_argument("output", help="Merged output .pcat path or directory")
@@ -660,6 +877,42 @@ def _build_parser(include_plugins: bool = True) -> argparse.ArgumentParser:
         action="append",
         default=None,
         help="Extract matching relative-path glob (can be specified more than once)",
+    )
+
+    p_repair = sub.add_parser("repair")
+    p_repair.add_argument(
+        "archive",
+        help="Archive index whose module chunk needs repair",
+    )
+    p_repair.add_argument(
+        "-k",
+        "--key",
+        default=None,
+        help="Archive key (defaults to configured default_key)",
+    )
+    p_repair.add_argument(
+        "-b",
+        "--backup",
+        default=None,
+        help="Parity backup path (default: backup_pcat/<project>.backup)",
+    )
+
+    p_restore = sub.add_parser("restore")
+    p_restore.add_argument(
+        "backup",
+        help="Full-backup module or .backup file",
+    )
+    p_restore.add_argument(
+        "-o",
+        "--output",
+        default=None,
+        help="Directory for the restored index and module files",
+    )
+    p_restore.add_argument(
+        "-k",
+        "--key",
+        default=None,
+        help="Archive key (defaults to configured default_key)",
     )
 
     p_info = sub.add_parser("info")
@@ -802,10 +1055,10 @@ def _build_parser(include_plugins: bool = True) -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
     if not args:
-        print(f"v{version}")
+        print(f"{ASCII_ART}v{version}")
         return 0
     if len(args) == 1 and args[0] in ("-h", "--help", "/?"):
-        print(HELP_TEXT.strip())
+        print(f"{ASCII_ART}{HELP_TEXT.strip()}")
         return 0
     if len(args) == 1 and args[0] == "-o":
         run_project_cat_terminal(version=version)
@@ -834,6 +1087,17 @@ def main(argv: list[str] | None = None) -> int:
 
     mgr = None if args[0] == "doctor" else get_plugin_manager()
     known_cmds = BUILTIN_COMMANDS + (tuple(mgr.commands.keys()) if mgr is not None else ())
+    if (
+        args[0] not in known_cmds
+        and not args[0].startswith("-")
+        and (Path.cwd() / "pcat.json").is_file()
+    ):
+        try:
+            if args[0] in get_hooks():
+                return run_hook(args[0], args[1:])
+        except Exception as exc:
+            print(f"[ERR] {exc}")
+            return 1
     if args[0] in known_cmds:
         parser = _build_parser(include_plugins=mgr is not None)
         try:
@@ -843,6 +1107,101 @@ def main(argv: list[str] | None = None) -> int:
         try:
             if ns.command == "plugins":
                 return _print_plugins()
+
+            if ns.command == "dictionary":
+                if ns.dictionary_action == "info":
+                    words, words_id = load_dictionary(ns.library)
+                    print(
+                        f"Dictionary    : "
+                        f"{Path(ns.library).resolve() if ns.library else 'bundled dictionary.pcatlib'}"
+                    )
+                    print(f"Format        : {DICTIONARY_FORMAT}")
+                    print(f"Words         : {len(words)}")
+                    print(f"SHA-256       : {words_id}")
+                    return 0
+                if ns.dictionary_action == "train":
+                    output_path = train_dictionary(
+                        ns.source,
+                        ns.output,
+                        limit=ns.limit,
+                        force=ns.force,
+                    )
+                    words, words_id = load_dictionary(output_path)
+                    print(f"[DICTIONARY CREATED] {output_path}")
+                    print(f"Words         : {len(words)}")
+                    print(f"SHA-256       : {words_id}")
+                    return 0
+                print("[ERR] Usage: pcat dictionary {info|train <path> -o <file.pcatlib>}")
+                return 1
+
+            if ns.command == "deps":
+                if ns.deps_action == "bundle":
+                    def report_scan(report: dict[str, Any]) -> None:
+                        print(
+                            f"[AUTO-SCAN] {report['files_scanned']} Python file(s); "
+                            f"{len(report['imports'])} import(s)"
+                        )
+                        for requirement in report["requirements"]:
+                            print(f"[FOUND] {requirement}")
+                        for warning in report["warnings"]:
+                            print(f"[WARN] {warning}")
+
+                    library = bundle_dependencies(
+                        ns.project,
+                        ns.output,
+                        requirements_file=ns.requirements,
+                        force=ns.force,
+                        on_scan=report_scan,
+                        exclude_patterns=ns.exclude,
+                    )
+                    print(f"[DEPENDENCIES BUNDLED] {library['path']}")
+                    print(f"Packages      : {library['wheel_count']}")
+                    print(f"Wheel bytes   : {library['wheel_bytes']}")
+                    if not library["manifest"].get("complete", True):
+                        print(
+                            "[WARN] This dependency library may be incomplete; "
+                            "review the import warnings above."
+                        )
+                    print(
+                        "Target        : "
+                        f"Python {library['manifest']['python_version']} / "
+                        f"{library['manifest']['platform']}"
+                    )
+                    return 0
+                if ns.deps_action in {"info", "verify"}:
+                    library = inspect_dependency_library(ns.library)
+                    if ns.deps_action == "info":
+                        manifest = library["manifest"]
+                        print(f"Library       : {library['path']}")
+                        print(f"Format        : {manifest['format']}")
+                        print(
+                            f"Target        : Python {manifest['python_version']} / "
+                            f"{manifest['platform']}"
+                        )
+                        print(f"Packages      : {library['wheel_count']}")
+                        print(f"Wheel bytes   : {library['wheel_bytes']}")
+                        if not manifest.get("complete", True):
+                            print("Status        : incomplete (some imports were unresolved)")
+                            scan = manifest.get("dependency_scan", {})
+                            for warning in scan.get("warnings", []):
+                                print(f"  [WARN] {warning}")
+                        else:
+                            print("Status        : complete")
+                        for package in library["packages"]:
+                            print(f"  {package['name']}=={package['version']}")
+                    else:
+                        status = (
+                            "; import scan incomplete"
+                            if not library["manifest"].get("complete", True)
+                            else ""
+                        )
+                        print(
+                            f"[DEPENDENCY LIBRARY VALID] {library['path']} "
+                            f"({library['wheel_count']} wheel(s){status})"
+                        )
+                    return 0
+                print("[ERR] Usage: pcat deps {bundle|info|verify} ...")
+                return 1
 
             if ns.command == "plugin":
                 if ns.plugin_action in (None, "list"):
@@ -877,6 +1236,7 @@ def main(argv: list[str] | None = None) -> int:
                         project_version=ns.project_version,
                         note=ns.note,
                         incremental=ns.incremental,
+                        dictionary=ns.dictionary_file or ns.dictionary,
                     )
                     target = (
                         Path(output_base).resolve()
@@ -897,9 +1257,21 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"[DRY RUN] Raw size    : {preview.raw_bytes} B")
                     print(f"[DRY RUN] Compressed  : {preview.compressed_bytes} B")
                     print(
+                        f"[DRY RUN] Dictionary  : "
+                        f"{'used' if preview.dictionary_used else 'not used'}"
+                    )
+                    print(
                         f"[DRY RUN] Est. archive: ~{preview.estimated_packed_bytes} B "
                         f"({preview.chunk_count} module(s))"
                     )
+                    if ns.backup_full is not None:
+                        estimated_full_size = preview.estimated_packed_bytes * (
+                            preview.chunk_count + 1
+                        )
+                        print(
+                            f"[DRY RUN] Est. with full backup: ~{estimated_full_size} B "
+                            "(one full archive copy embedded per module)"
+                        )
                     print(
                         f"[DRY RUN] Executable  : "
                         f"{'yes' if preview.executable else 'no (data-only)'}"
@@ -920,6 +1292,9 @@ def main(argv: list[str] | None = None) -> int:
                     project_version=ns.project_version,
                     note=ns.note,
                     incremental=ns.incremental,
+                    dictionary=ns.dictionary_file or ns.dictionary,
+                    create_backup=ns.backup,
+                    full_backup=ns.backup_full,
                 )
                 print(f"[PACKED] Index      : {res.index_path}")
                 if used_profile:
@@ -928,6 +1303,28 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"[PACKED] Files      : {res.file_count}")
                 print(f"[PACKED] Executable : {'yes' if res.executable else 'no (data-only)'}")
                 print(f"[PACKED] Entry point: {res.entry_point or '-'}")
+                print(
+                    f"[PACKED] Dictionary : "
+                    f"{'used' if res.dictionary_used else 'not used'}"
+                )
+                if res.backup_path is not None:
+                    print(f"[PACKED] Backup    : {res.backup_path}")
+                    backup_ratio = res.backup_path.stat().st_size / max(1, res.packed_bytes)
+                    if backup_ratio > BACKUP_SIZE_WARNING_RATIO:
+                        print(
+                            "[WARN] Backup is "
+                            f"{backup_ratio:.0%} of the .pcat bundle; smaller chunks "
+                            "can reduce parity-backup size."
+                        )
+                for path in res.full_backup_paths:
+                    print(f"[PACKED] Full backup: {path}")
+                for warning in res.full_backup_warnings:
+                    print(f"[WARN] Full backup copy skipped on {warning}")
+                if ns.backup_full is not None:
+                    print(
+                        "[PACKED] Full recovery data embedded in "
+                        f"{len(res.chunk_paths)} module(s)"
+                    )
                 print(f"[PACKED] Size       : {res.raw_bytes} B -> {res.packed_bytes} B")
                 return 0
 
@@ -997,6 +1394,19 @@ def main(argv: list[str] | None = None) -> int:
                 print("Keep this key private and provide the same key file to signature verifiers.")
                 return 0
 
+            if ns.command == "publisher-keygen":
+                private_path, public_path = generate_publisher_keypair(
+                    ns.output,
+                    ns.public_key,
+                )
+                print(f"[PRIVATE KEY] {private_path}")
+                print(f"[PUBLIC KEY]  {public_path}")
+                print(
+                    "Pin the public key in the pcat build used by verifiers; "
+                    "keep the private key private."
+                )
+                return 0
+
             if ns.command == "sign":
                 signature_path = sign_archive(
                     ns.archive,
@@ -1021,6 +1431,34 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"[SIGNATURE INVALID] {ns.archive}")
                 return 1
 
+            if ns.command == "stamp":
+                stamp_path = stamp_archive(
+                    ns.archive,
+                    private_key_file=ns.key_file,
+                    archive_key=ns.archive_key,
+                )
+                _, _, stamped_manifest = read_manifest(
+                    stamp_path,
+                    key=ns.archive_key,
+                )
+                print(f"[STAMPED] {stamp_path}")
+                print(
+                    f"[OFFSET] "
+                    f"{stamped_manifest['publisher_signature']['offset']}"
+                )
+                return 0
+
+            if ns.command == "verify-stamp":
+                valid = verify_archive_stamp(
+                    ns.archive,
+                    archive_key=ns.archive_key,
+                )
+                if valid:
+                    print(f"[TRUSTED STAMP VALID] {ns.archive}")
+                    return 0
+                print(f"[STAMP INVALID] {ns.archive}")
+                return 1
+
             if ns.command == "snapshot":
                 if ns.snapshot_action == "create":
                     record = create_snapshot(ns.project)
@@ -1029,6 +1467,7 @@ def main(argv: list[str] | None = None) -> int:
                         f"({record.file_count} file(s), {record.total_bytes} B)"
                     )
                     return 0
+
                 if ns.snapshot_action == "list":
                     records = list_snapshots(ns.project)
                     if not records:
@@ -1203,6 +1642,45 @@ def main(argv: list[str] | None = None) -> int:
                 print("[ERR] Usage: pcat task {list|run <name> [project]}")
                 return 1
 
+            if ns.command == "hook":
+                if ns.hook_action == "add":
+                    command = (
+                        ns.hook_command[1:]
+                        if ns.hook_command[:1] == ["--"]
+                        else ns.hook_command
+                    )
+                    if not command:
+                        raise ValueError("Provide a command after '--'")
+                    reserved = BUILTIN_COMMANDS + (
+                        tuple(mgr.commands.keys()) if mgr is not None else ()
+                    )
+                    if ns.name in reserved or ns.name == "new":
+                        raise ValueError(f"Hook name conflicts with a pcat command: {ns.name}")
+                    add_hook(ns.name, command, ns.project)
+                    print(f"[HOOK ADDED] {ns.name}")
+                    return 0
+                if ns.hook_action == "list":
+                    hooks = get_hooks(ns.project)
+                    if not hooks:
+                        print("No hooks configured in pcat.json.")
+                        return 0
+                    for name, command in sorted(hooks.items()):
+                        print(f"{name}: {' '.join(command)}")
+                    return 0
+                if ns.hook_action == "run":
+                    extra_args = (
+                        ns.extra_args[1:]
+                        if ns.extra_args[:1] == ["--"]
+                        else ns.extra_args
+                    )
+                    return run_hook(ns.name, extra_args, ns.project)
+                if ns.hook_action == "remove":
+                    remove_hook(ns.name, ns.project)
+                    print(f"[HOOK REMOVED] {ns.name}")
+                    return 0
+                print("[ERR] Usage: pcat hook {add|list|run|remove} ...")
+                return 1
+
             if ns.command == "verify":
                 rep = inspect_archive(ns.archive, key=ns.key)
                 if rep.ok:
@@ -1317,13 +1795,48 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 print(f"[UNPACKED] {count} file(s) extracted to: {out_dir}")
                 return 0
+            if ns.command == "repair":
+                repaired_chunks = repair_archive_chunk(
+                    ns.archive,
+                    key=ns.key,
+                    backup_file=ns.backup,
+                )
+                if repaired_chunks:
+                    for chunk_path in repaired_chunks:
+                        print(f"[REPAIRED] Module chunk restored: {chunk_path}")
+                else:
+                    print("[REPAIR] All module chunks are already valid.")
+                return 0
+            if ns.command == "restore":
+                index_path, restored_paths = restore_full_backup(
+                    ns.backup,
+                    target_directory=ns.output,
+                    key=ns.key,
+                )
+                print(f"[RESTORED] Index   : {index_path}")
+                print(
+                    f"[RESTORED] Modules : "
+                    f"{len(restored_paths) - 1} file(s) in {index_path.parent}"
+                )
+                return 0
             if ns.command == "info":
                 idx_path, _, manifest = read_manifest(ns.archive, key=ns.key)
                 chunk_header_bytes = len(MAGIC_CHUNK) + 8
-                declared_module_bytes = sum(
-                    int(chunk.get("size", 0)) + chunk_header_bytes
-                    for chunk in manifest.get("chunks", [])
-                )
+                declared_module_bytes = 0
+                for chunk in manifest.get("chunks", []):
+                    declared_size = int(chunk.get("size", 0)) + chunk_header_bytes
+                    try:
+                        chunk_path = _safe_child_path(
+                            idx_path.parent,
+                            str(chunk.get("file", "")),
+                        )
+                    except ValueError:
+                        chunk_path = None
+                    declared_module_bytes += (
+                        chunk_path.stat().st_size
+                        if chunk_path is not None and chunk_path.is_file()
+                        else declared_size
+                    )
                 print(f"Archive     : {idx_path}")
                 print(f"Project     : {manifest['project']}")
                 print(f"Version     : {manifest.get('project_version') or '-'}")
