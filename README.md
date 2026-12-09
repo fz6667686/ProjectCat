@@ -79,6 +79,8 @@ pcat sign dist/my_app.pcat
 pcat verify-signature dist/my_app.pcat
 pcat run dist/my_app.pcat
 pcat unpack dist/my_app.pcat -o unpacked
+pcat fetch owner/my_app --tag v1.0.0 -o downloads
+pcat run-remote owner/my_app --tag v1.0.0
 pcat task list my_app
 pcat hook add --project . build -- pcat pack . --profile release
 pcat build
@@ -385,6 +387,26 @@ pcat run <file.pcat> [--key <key>] [--entry <path>] [--profile <name>] [-- <prog
 - Arguments after `--` are passed to the program without being processed by `pcat`. For example: `pcat run app.pcat -- --verbose`.
 
 A data-only archive cannot be run directly. The required interpreter or runtime must be installed separately.
+
+### Download and run a remote release
+
+```text
+pcat fetch <owner/repo|repository-url|https-url> [-o <directory>]
+    [--tag <release-tag>] [--asset <index.pcat>] [--key <key>] [--token-env <variable>]
+pcat run-remote <owner/repo|repository-url|https-url>
+    [--tag <release-tag>] [--asset <index.pcat>] [--key <key>]
+    [--entry <path>] [--profile <name>] [--token-env <variable>] [--yes]
+    [-- <program-arguments>...]
+```
+
+- `owner/repo` and GitHub repository URLs use GitHub Releases. GitLab project URLs use GitLab Releases. The default is the latest published release; use `--tag` to choose a specific release.
+- Release assets must include the `.pcat` index and every module referenced by it. If a release contains one index archive, `pcat` selects it automatically; use `--asset <index.pcat>` when there is more than one. Chunk assets are matched by filename.
+- A direct HTTPS URL to an index `.pcat` file is also supported. Its module files must be available beside it at the same URL path.
+- `fetch` downloads the index and its referenced modules, verifies the complete archive, and writes the files into the current directory or `-o <directory>`. Existing files are never overwritten.
+- `run-remote` downloads into a temporary directory, verifies the archive, and runs its entry point; the temporary download is removed afterward. It asks for confirmation before downloading and running. `--yes` skips the prompt. Arguments after `--` are passed to the entry point.
+- Run workspaces are retained after the program exits so child processes can finish using them. At the start of each `pcat` command, stale `pcat_run_*` and `pcat_remote_run_*` workspaces in the system temporary directory are cleaned. On Windows, workspaces created by a still-running `pcat` process are skipped; if another process still holds a workspace, cleanup warns and retries on a later command. On other systems, unowned workspaces are removed only after 24 hours. This does not clear the incremental packing cache.
+- `--key` supplies the archive key; otherwise the configured default key is used. Private GitHub/GitLab releases can use a token stored in an environment variable. By default, `GITHUB_TOKEN` or `GITLAB_TOKEN` is used when set; `--token-env` selects another variable. Do not put access tokens directly in command arguments.
+- Verification checks archive integrity, not whether the publisher is trustworthy. Running an archive executes its code with the current user's permissions; review the source/publisher and use `pcat verify-signature` or `pcat verify-stamp` when a trusted signature is available.
 
 ### Run profiles and project tasks
 

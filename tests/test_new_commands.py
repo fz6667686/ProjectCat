@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import os
 import subprocess
 import tempfile
 import unittest
@@ -9,6 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from pcat import cli
+from pcat.cleanup import _is_process_running, cleanup_stale_run_workspaces
 from pcat.packer import _entry_command, pack_project, run_project
 from pcat.serv import MiniServerDaemon
 
@@ -114,6 +116,70 @@ class NewCommandTests(unittest.TestCase):
             self.assertEqual(command[0], "node")
             self.assertTrue(command[1].endswith("main.js"))
             self.assertEqual(command[2], "--sample")
+
+    def test_run_leaves_workspace_for_cleanup_on_next_cli_invocation(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            source = root / "source"
+            source.mkdir()
+            (source / "main.py").write_text("print('ok')\n", encoding="utf-8")
+            packed = pack_project(
+                source,
+                output_base=root / "app.pcat",
+                key="test-key",
+                entry_point="main.py",
+            )
+            original_mkdtemp = tempfile.mkdtemp
+
+            def create_workspace(prefix):
+                return original_mkdtemp(prefix=prefix, dir=root)
+
+            with (
+                patch("pcat.packer.tempfile.mkdtemp", side_effect=create_workspace),
+                patch(
+                    "pcat.packer.subprocess.run",
+                    return_value=subprocess.CompletedProcess([], 3),
+                ),
+            ):
+                status = run_project(packed.index_path, key="test-key")
+
+            self.assertEqual(status, 3)
+            self.assertTrue(any(root.glob(f"pcat_run_{os.getpid()}_*")))
+
+    def test_cleanup_removes_only_stale_pcat_run_workspaces(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            stale = root / "pcat_run_stale"
+            recent = root / f"pcat_remote_run_{os.getpid()}_recent"
+            unrelated = root / "pcat-pack-cache"
+            stale.mkdir()
+            recent.mkdir()
+            unrelated.mkdir()
+            now = 2_000_000_000
+            old_timestamp = now - 60 * 60 * 25
+            os.utime(stale, (old_timestamp, old_timestamp))
+            os.utime(recent, (now, now))
+            os.utime(unrelated, (old_timestamp, old_timestamp))
+
+            with patch("pcat.cleanup._is_process_running", return_value=True):
+                removed = cleanup_stale_run_workspaces(root, now=now)
+
+            self.assertEqual(removed, 1)
+            self.assertFalse(stale.exists())
+            self.assertTrue(recent.exists())
+            self.assertTrue(unrelated.exists())
+
+    def test_windows_process_check_ignores_non_ascii_tasklist_bytes(self) -> None:
+        completed = subprocess.CompletedProcess(
+            args=[],
+            returncode=0,
+            stdout=b'"\x88python.exe","31415","Console","1","12,345 K"\r\n',
+        )
+        with (
+            patch("pcat.cleanup.os.name", "nt"),
+            patch("pcat.cleanup.subprocess.run", return_value=completed),
+        ):
+            self.assertTrue(_is_process_running(31415))
 
     def test_windows_executable_entry_point_runs_directly(self) -> None:
         executable = Path("app.exe")

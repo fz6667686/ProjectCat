@@ -7,12 +7,14 @@ import platform
 import shutil
 import subprocess
 import sys
+import tempfile
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from pcat import __app_name__ as app_name, __version__ as version
 from pcat.audit import audit_project
+from pcat.cleanup import cleanup_stale_run_workspaces
 from pcat.backup import (
     BACKUP_SIZE_WARNING_RATIO,
     repair_archive_chunk,
@@ -77,6 +79,7 @@ from pcat.packer import (
 )
 from pcat.project import get_tasks, run_task
 from pcat.plugins import DEFAULT_PLUGINS_DIR, create_plugin_template, get_plugin_manager
+from pcat.remote import fetch_archive
 from pcat.serv import (
     SERV_ROOT,
     SERV_STATE_FILE,
@@ -169,6 +172,10 @@ Usage:
   pcat plugin init <name> [-o dir]          Generate a starter plugin template
   pcat run <file.pcat> [--key k] [--entry file] [--profile name] [-- args...]
                                             Run executable or interpreted .pcat entry point
+  pcat fetch <owner/repo|https-url> [-o dir] [--tag tag] [--asset file.pcat]
+                                            Download and verify a release archive
+  pcat run-remote <owner/repo|https-url> [--tag tag] [--asset file.pcat] [-- args...]
+                                            Confirm, download, verify, and run a release archive
   pcat unpack <file.pcat> [-o dir] [--key k]
                                             Verify & unpack .pcat modules into directory
   pcat repair <file.pcat> [--key k] [--backup file.backup]
@@ -280,6 +287,8 @@ BUILTIN_COMMANDS = (
     "plugins",
     "plugin",
     "run",
+    "fetch",
+    "run-remote",
     "unpack",
     "info",
     "box",
@@ -867,6 +876,43 @@ def _build_parser(include_plugins: bool = True) -> argparse.ArgumentParser:
     p_run.add_argument("-pr", "--profile", default=None, help="Named run profile from the project's pcat.json")
     p_run.add_argument("extra_args", nargs=argparse.REMAINDER, help="Arguments passed to script")
 
+    p_fetch = sub.add_parser("fetch")
+    p_fetch.add_argument(
+        "source",
+        help="GitHub/GitLab repository (owner/repo) or direct HTTPS .pcat index URL",
+    )
+    p_fetch.add_argument("-o", "--output", default=None, help="Directory for the index and its modules")
+    p_fetch.add_argument("-k", "--key", default=None, help="Archive key (defaults to config)")
+    p_fetch.add_argument("--tag", default=None, help="Release tag (defaults to the latest release)")
+    p_fetch.add_argument("--asset", default=None, help="Index .pcat asset when the release has multiple archives")
+    p_fetch.add_argument(
+        "--token-env",
+        default=None,
+        help="Environment variable containing a GitHub/GitLab API token",
+    )
+
+    p_run_remote = sub.add_parser("run-remote")
+    p_run_remote.add_argument(
+        "source",
+        help="GitHub/GitLab repository (owner/repo) or direct HTTPS .pcat index URL",
+    )
+    p_run_remote.add_argument("-k", "--key", default=None, help="Archive key (defaults to config)")
+    p_run_remote.add_argument("-e", "--entry", default=None, help="Override the archive entry point")
+    p_run_remote.add_argument("-pr", "--profile", default=None, help="Named run profile from the archive")
+    p_run_remote.add_argument("--tag", default=None, help="Release tag (defaults to the latest release)")
+    p_run_remote.add_argument("--asset", default=None, help="Index .pcat asset when the release has multiple archives")
+    p_run_remote.add_argument(
+        "--token-env",
+        default=None,
+        help="Environment variable containing a GitHub/GitLab API token",
+    )
+    p_run_remote.add_argument("-y", "--yes", action="store_true", help="Skip the run confirmation")
+    p_run_remote.add_argument(
+        "extra_args",
+        nargs="*",
+        help="Arguments passed to the archive entry point after '--'",
+    )
+
     p_unpack = sub.add_parser("unpack")
     p_unpack.add_argument("archive", help="Path to index .pcat file")
     p_unpack.add_argument("-o", "--output", default=None, help="Destination directory")
@@ -1053,6 +1099,7 @@ def _build_parser(include_plugins: bool = True) -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    cleanup_stale_run_workspaces()
     args = sys.argv[1:] if argv is None else argv
     if not args:
         print(f"{ASCII_ART}v{version}")
@@ -1786,6 +1833,51 @@ def main(argv: list[str] | None = None) -> int:
                     extra_args=forwarded,
                     run_profile=ns.profile,
                 )
+            if ns.command == "fetch":
+                index_path = fetch_archive(
+                    ns.source,
+                    output_dir=ns.output,
+                    key=ns.key,
+                    asset_name=ns.asset,
+                    tag=ns.tag,
+                    token_env=ns.token_env,
+                )
+                print(f"[VERIFIED] {index_path}")
+                return 0
+            if ns.command == "run-remote":
+                if not ns.yes and not _confirm_project_launch(
+                    f"Download and run archive from '{ns.source}'"
+                ):
+                    print("Remote run cancelled.")
+                    return 1
+                if ns.yes:
+                    print(
+                        "[WARNING] pcat does not sandbox launched code or restrict "
+                        "filesystem access. It runs with the current user's permissions."
+                    )
+                forwarded = list(ns.extra_args)
+                if forwarded and forwarded[0] == "--":
+                    forwarded = forwarded[1:]
+                with tempfile.TemporaryDirectory(
+                    prefix=f"pcat_remote_run_{os.getpid()}_"
+                ) as temporary:
+                    index_path = fetch_archive(
+                        ns.source,
+                        output_dir=temporary,
+                        key=ns.key,
+                        asset_name=ns.asset,
+                        tag=ns.tag,
+                        token_env=ns.token_env,
+                        announce=False,
+                    )
+                    print(f"[VERIFIED] Downloaded remote archive: {ns.source}")
+                    return run_project(
+                        index_file=index_path,
+                        key=ns.key,
+                        entry_override=ns.entry,
+                        extra_args=forwarded,
+                        run_profile=ns.profile,
+                    )
             if ns.command == "unpack":
                 out_dir, count = unpack_project(
                     index_file=ns.archive,

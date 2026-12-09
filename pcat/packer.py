@@ -1034,21 +1034,20 @@ def run_project(
     if not target_entry:
         raise ValueError("No entry point defined in .pcat archive")
 
-    with tempfile.TemporaryDirectory(prefix="pcat_run_") as tmp_dir:
-        tmp_root = Path(tmp_dir).resolve()
-        unpack_project(index_file=index_file, target_dir=tmp_root, key=eff_key)
+    tmp_root = Path(tempfile.mkdtemp(prefix=f"pcat_run_{os.getpid()}_")).resolve()
+    unpack_project(index_file=index_file, target_dir=tmp_root, key=eff_key)
 
-        script_path = _safe_child_path(tmp_root, target_entry)
-        if not script_path.is_file():
-            raise FileNotFoundError(f"Entry point file not found in archive: {target_entry}")
+    script_path = _safe_child_path(tmp_root, target_entry)
+    if not script_path.is_file():
+        raise FileNotFoundError(f"Entry point file not found in archive: {target_entry}")
 
-        env = os.environ.copy()
-        env["PYTHONUTF8"] = "1"
-        env["PYTHONIOENCODING"] = "utf-8"
+    env = os.environ.copy()
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
 
-        cmd = _entry_command(script_path, [*profile_args, *(extra_args or [])])
-        proc = subprocess.run(cmd, cwd=str(tmp_root), env=env)
-        return proc.returncode
+    cmd = _entry_command(script_path, [*profile_args, *(extra_args or [])])
+    proc = subprocess.run(cmd, cwd=str(tmp_root), env=env)
+    return proc.returncode
 
 
 def _entry_command(entry_path: Path, extra_args: list[str]) -> list[str]:
